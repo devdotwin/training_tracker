@@ -1,0 +1,27 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Build outputs
+backend/dist/
+frontend/dist/
+
+# Local embedded database & uploaded evidence files
+data/pgdata/
+storage/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local design/screenshot artifacts
+.impeccable/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

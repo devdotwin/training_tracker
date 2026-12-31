@@ -1,0 +1,91 @@
+import type {
+  AssignmentRow,
+  AuditLogEntry,
+  DashboardData,
+  Employee,
+  EvidenceItem,
+  Team,
+  Training,
+  User
+} from "./types.ts";
+
+let currentDevEid = localStorage.getItem("tl_dev_eid") || "EID-1002";
+
+export function getDevEid(): string {
+  return currentDevEid;
+}
+
+export function setDevEid(eid: string): void {
+  currentDevEid = eid;
+  localStorage.setItem("tl_dev_eid", eid);
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    ...((options.headers as Record<string, string>) || {}),
+    "X-Dev-User-Eid": currentDevEid
+  };
+  if (!(options.body instanceof FormData) && options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { ...options, headers });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  getMe: () => request<{ user: User }>("/api/me"),
+  getDevUsers: () => request<{ users: User[] }>("/api/dev-users"),
+  getDashboard: (fy = "FY27") => request<DashboardData>(`/api/dashboard?fy=${encodeURIComponent(fy)}`),
+  getAssignments: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return request<{ rows: AssignmentRow[]; total: number; page: number; pageSize: number; totalPages: number }>(
+      `/api/assignments?${qs.toString()}`
+    );
+  },
+  createAssignment: (body: { employee_id: number; training_id: number; remarks?: string }) =>
+    request<{ assignment: unknown }>("/api/assignments", { method: "POST", body: JSON.stringify(body) }),
+  updateAssignment: (id: number, body: { status?: string; completion_date?: string | null; remarks?: string }) =>
+    request<{ assignment: unknown }>(`/api/assignments/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  uploadEvidence: (id: number, file: File, completionDate: string) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("completion_date", completionDate);
+    return request<{
+      evidence: { signed_view_url: string };
+      verification: { passed: boolean; reason: string };
+      autoCompleted: boolean;
+    }>(`/api/assignments/${id}/evidence`, { method: "POST", body: fd });
+  },
+  getEvidence: (params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params);
+    return request<{ items: EvidenceItem[] }>(`/api/evidence?${qs.toString()}`);
+  },
+  getTeams: (includeArchived = false) => request<{ teams: Team[] }>(`/api/teams?includeArchived=${includeArchived}`),
+  createTeam: (body: Partial<Team>) => request<{ team: Team }>("/api/teams", { method: "POST", body: JSON.stringify(body) }),
+  updateTeam: (id: number, body: Partial<Team>) =>
+    request<{ team: Team }>(`/api/teams/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  getEmployees: (params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params);
+    return request<{ employees: Employee[] }>(`/api/employees?${qs.toString()}`);
+  },
+  createEmployee: (body: Partial<Employee>) =>
+    request<{ employee: Employee }>("/api/employees", { method: "POST", body: JSON.stringify(body) }),
+  updateEmployee: (id: number, body: Partial<Employee>) =>
+    request<{ employee: Employee }>(`/api/employees/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  getTrainings: (params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params);
+    return request<{ trainings: Training[] }>(`/api/trainings?${qs.toString()}`);
+  },
+  createTraining: (body: Partial<Training>) =>
+    request<{ training: Training }>("/api/trainings", { method: "POST", body: JSON.stringify(body) }),
+  updateTraining: (id: number, body: Partial<Training>) =>
+    request<{ training: Training }>(`/api/trainings/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  getAudit: (limit = 80) => request<{ logs: AuditLogEntry[] }>(`/api/audit?limit=${limit}`)
+};
