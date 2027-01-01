@@ -84,26 +84,25 @@ def extract_text_from_image(file_path: Path) -> Tuple[str, Optional[str]]:
     if Image is None:
         return "", "Pillow is not installed for image processing."
     try:
-        img = Image.open(file_path)
+        with Image.open(file_path) as img:
+            # 1. Try Tesseract OCR if available
+            if pytesseract is not None:
+                try:
+                    text = pytesseract.image_to_string(img).strip()
+                    if text:
+                        return text, None
+                except Exception:
+                    pass
+
+            # 2. Fallback: check embedded PNG/EXIF text metadata (useful for generated certificates/tests)
+            meta_parts: List[str] = []
+            for k, v in (getattr(img, "info", {}) or {}).items():
+                if isinstance(v, str) and len(v.strip()) > 2:
+                    meta_parts.append(v.strip())
+            if meta_parts:
+                return "\n".join(meta_parts), None
     except Exception as exc:
         return "", f"Unable to open image: {exc}"
-
-    # 1. Try Tesseract OCR if available
-    if pytesseract is not None:
-        try:
-            text = pytesseract.image_to_string(img).strip()
-            if text:
-                return text, None
-        except Exception:
-            pass
-
-    # 2. Fallback: check embedded PNG/EXIF text metadata (useful for generated certificates/tests)
-    meta_parts: List[str] = []
-    for k, v in (getattr(img, "info", {}) or {}).items():
-        if isinstance(v, str) and len(v.strip()) > 2:
-            meta_parts.append(v.strip())
-    if meta_parts:
-        return "\n".join(meta_parts), None
 
     return "", "OCR could not extract readable text from image (ensure Tesseract OCR is installed or upload a PDF certificate)."
 

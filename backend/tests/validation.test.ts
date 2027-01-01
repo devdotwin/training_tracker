@@ -583,5 +583,115 @@ describe("TrainLedger Full Validation & RBAC Suite", () => {
         assert.equal(ok.data.verification.passed, true);
       });
     });
+
+    describe("Admin Evidence Review (Approve / Reject Flagged Evidence)", () => {
+      async function uploadMismatchedPdf(assignmentId: number, completionDate: string): Promise<number> {
+        const fd = new FormData();
+        const mismatchedPdf = makeSimplePdf("Unrelated Document - Wrong Course - 2025-01-01");
+        fd.append("file", new Blob([mismatchedPdf], { type: "application/pdf" }), "wrong-cert.pdf");
+        fd.append("completion_date", completionDate);
+        const res = await fetch(`${BASE}/api/assignments/${assignmentId}/evidence`, {
+          method: "POST",
+          headers: ADMIN_HEADERS,
+          body: fd
+        });
+        const data = (await res.json()) as Record<string, any>;
+        assert.equal(res.status, 201);
+        assert.equal(data.autoCompleted, false);
+        assert.equal(data.evidence.verification_status, "Needs Review");
+        return Number(data.evidence.id);
+      }
+
+      it("enforces RBAC (403 for employee) and validates ID, decision, and required reject notes (400/404)", async () => {
+        const badId = await apiJson("/api/evidence/abc/review", {
+          method: "PATCH",
+          body: { decision: "approve" }
+        });
+        assert.equal(badId.status, 400);
+        assert.equal(badId.data.field, "id");
+
+        const empBlocked = await apiJson("/api/evidence/1/review", {
+          method: "PATCH",
+          headers: EMP_HEADERS,
+          body: { decision: "approve" }
+        });
+        assert.equal(empBlocked.status, 403);
+
+        const badDecision = await apiJson("/api/evidence/1/review", {
+          method: "PATCH",
+          body: { decision: "maybe" }
+        });
+        assert.equal(badDecision.status, 400);
+        assert.equal(badDecision.data.field, "decision");
+
+        const rejectNoNotes = await apiJson("/api/evidence/1/review", {
+          method: "PATCH",
+          body: { decision: "reject", notes: "   " }
+        });
+        assert.equal(rejectNoNotes.status, 400);
+        assert.equal(rejectNoNotes.data.field, "notes");
+
+        const notFound = await apiJson("/api/evidence/999999/review", {
+          method: "PATCH",
+          body: { decision: "approve" }
+        });
+        assert.equal(notFound.status, 404);
+        assert.equal(notFound.data.field, "id");
+      });
+
+      it("rejects flagged evidence (clears queue & logs audit) and approves flagged evidence (auto-completes assignment & logs audit)", async () => {
+        // Reopen otherAssignmentId to In Progress before testing review workflow
+        await apiJson(`/api/assignments/${otherAssignmentId}`, {
+          method: "PATCH",
+          body: { status: "In Progress" }
+        });
+
+        const dashBefore = await apiJson("/api/dashboard?fy=FY27");
+        const baseFlagged = Number(dashBefore.data.flaggedForReview);
+
+        // 1. Upload mismatched PDF -> flagged as Needs Review
+        const evRejectId = await uploadMismatchedPdf(otherAssignmentId, "2027-01-05");
+        const dashFlagged = await apiJson("/api/dashboard?fy=FY27");
+        assert.equal(dashFlagged.data.flaggedForReview, baseFlagged + 1);
+
+        // 2. Admin rejects with notes -> status becomes Rejected, queue clears
+        const rej = await apiJson(`/api/evidence/${evRejectId}/review`, {
+          method: "PATCH",
+          body: { decision: "reject", notes: "  Wrong course certificate uploaded.  " }
+        });
+        assert.equal(rej.status, 200);
+        assert.equal(rej.data.evidence.verification_status, "Rejected");
+        assert.match(rej.data.evidence.verification_reason, /Wrong course certificate uploaded\./);
+        assert.equal(rej.data.assignment.status, "In Progress");
+
+        const dashAfterReject = await apiJson("/api/dashboard?fy=FY27");
+        assert.equal(dashAfterReject.data.flaggedForReview, baseFlagged);
+
+        // 3. Upload another mismatched PDF -> flagged again, then Admin approves -> Verified & Completed
+        const evApproveId = await uploadMismatchedPdf(otherAssignmentId, "2027-01-06");
+        const dashFlaggedAgain = await apiJson("/api/dashboard?fy=FY27");
+        assert.equal(dashFlaggedAgain.data.flaggedForReview, baseFlagged + 1);
+
+        const appRes = await apiJson(`/api/evidence/${evApproveId}/review`, {
+          method: "PATCH",
+          body: { decision: "approve", notes: "  Verified manually in Workday.  " }
+        });
+        assert.equal(appRes.status, 200);
+        assert.equal(appRes.data.evidence.verification_status, "Verified");
+        assert.match(appRes.data.evidence.verification_reason, /Verified manually in Workday\./);
+        assert.equal(appRes.data.assignment.status, "Completed");
+        assert.equal(appRes.data.assignment.completion_date, "2027-01-06");
+
+        const dashAfterApprove = await apiJson("/api/dashboard?fy=FY27");
+        assert.equal(dashAfterApprove.data.flaggedForReview, baseFlagged);
+
+        // 4. Verify Audit Log entries exist for both actions
+        const auditRes = await apiJson("/api/audit?limit=10");
+        assert.equal(auditRes.status, 200);
+        const actions = auditRes.data.logs.map((l: any) => l.action);
+        assert.ok(actions.includes("EVIDENCE_REJECTED"));
+        assert.ok(actions.includes("EVIDENCE_APPROVED"));
+      });
+    });
   });
 });

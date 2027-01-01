@@ -2,6 +2,8 @@ export type Role = "admin" | "employee";
 
 export type AssignmentStatus = "Not Started" | "In Progress" | "Completed" | "Not Applicable";
 
+export type VerificationStatus = "Pending" | "Verified" | "Needs Review" | "Rejected";
+
 export interface User {
   id: number;
   eid: string;
@@ -73,7 +75,7 @@ export interface AssignmentRow {
   training_link: string;
   evidence_id: number | null;
   evidence_name: string | null;
-  verification_status: "Pending" | "Verified" | "Needs Review" | null;
+  verification_status: VerificationStatus | null;
   verification_reason: string | null;
   signed_view_url: string | null;
 }
@@ -108,7 +110,7 @@ export interface EvidenceItem {
   assignment_id: number;
   original_name: string;
   submitted_completion_date: string;
-  verification_status: "Pending" | "Verified" | "Needs Review";
+  verification_status: VerificationStatus;
   verification_reason: string;
   uploaded_by: string;
   uploaded_at: string;

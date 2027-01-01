@@ -136,7 +136,7 @@ export default function MyTrainingsView({ user }: { user: User }): React.ReactEl
                 <span className={`cat-tag ${categoryClass(a.category)}`}>{a.category}</span>
                 <span
                   className="evidence-pill"
-                  data-state={a.verification_status === "Verified" ? "ok" : a.verification_status === "Needs Review" ? "err" : "none"}
+                  data-state={a.verification_status === "Verified" ? "ok" : (a.verification_status === "Needs Review" || a.verification_status === "Rejected") ? "err" : "none"}
                   title={a.verification_reason || "No evidence attached"}
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -153,6 +153,9 @@ export default function MyTrainingsView({ user }: { user: User }): React.ReactEl
                 {a.completion_date ? ` · Completed ${formatDate(a.completion_date)}` : ""}
               </div>
 
+              {a.verification_status === "Rejected" && a.verification_reason && (
+                <div className="panel-sub" style={{ color: "var(--danger)" }}>{a.verification_reason}</div>
+              )}
               {a.remarks && <div className="panel-sub">Remarks: {a.remarks}</div>}
 
               <div className="tr-card-foot">

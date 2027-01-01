@@ -186,10 +186,16 @@ app.get("/api/dashboard", requireAdmin, async (req: Request, res: Response, next
     const completionPct = applicable > 0 ? Math.round((byStatus["Completed"] / applicable) * 100) : 0;
 
     const flaggedRes = await query<{ cnt: number }>(
-      `SELECT COUNT(DISTINCT a.id)::int AS cnt
+      `SELECT COUNT(*)::int AS cnt
        FROM assignments a
        JOIN trainings tr ON tr.id = a.training_id
-       JOIN evidence_files ev ON ev.assignment_id = a.id
+       JOIN LATERAL (
+         SELECT ef.verification_status
+         FROM evidence_files ef
+         WHERE ef.assignment_id = a.id
+         ORDER BY ef.uploaded_at DESC, ef.id DESC
+         LIMIT 1
+       ) ev ON TRUE
        ${fyWhere ? `${fyWhere} AND` : "WHERE"} ev.verification_status = 'Needs Review'`,
       fyParams
     );
@@ -357,7 +363,7 @@ app.get("/api/assignments", async (req: Request, res: Response, next: NextFuncti
        LEFT JOIN LATERAL (
          SELECT * FROM evidence_files ef
          WHERE ef.assignment_id = a.id
-         ORDER BY ef.uploaded_at DESC
+         ORDER BY ef.uploaded_at DESC, ef.id DESC
          LIMIT 1
        ) ev ON TRUE
        ${whereSql}
@@ -678,6 +684,131 @@ app.get("/api/evidence", requireAdmin, async (req: Request, res: Response, next:
       return { ...row, signed_view_url: `/api/evidence/file/${signed.token}`, expires_at: signed.expiresAt };
     });
     res.json({ items });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ADMIN MANUAL REVIEW OF FLAGGED EVIDENCE (Admin only)
+app.patch("/api/evidence/:id/review", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = req.user!;
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid evidence ID." });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const decision = trimStr(body.decision).toLowerCase();
+    const notes = trimStr(body.notes);
+
+    const errors: FieldError[] = [];
+    if (decision !== "approve" && decision !== "reject") {
+      errors.push({ field: "decision", message: "Decision must be 'approve' or 'reject'." });
+    }
+    if (decision === "reject" && !notes) {
+      errors.push({ field: "notes", message: "Review notes are required when rejecting evidence." });
+    }
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
+      return;
+    }
+
+    const cur = await query(
+      `SELECT ev.id, ev.assignment_id, ev.storage_key, ev.original_name, ev.mime_type, ev.size_bytes,
+              TO_CHAR(ev.submitted_completion_date, 'YYYY-MM-DD') AS submitted_completion_date,
+              ev.verification_status, ev.verification_reason, ev.uploaded_by, ev.uploaded_at,
+              a.status AS assignment_status,
+              TO_CHAR(a.completion_date, 'YYYY-MM-DD') AS assignment_completion_date,
+              a.remarks AS assignment_remarks,
+              tr.name AS training_name
+       FROM evidence_files ev
+       JOIN assignments a ON a.id = ev.assignment_id
+       JOIN trainings tr ON tr.id = a.training_id
+       WHERE ev.id = $1`,
+      [id]
+    );
+    if (!cur.rows.length) {
+      sendValidationError(res, 404, { field: "id", message: "Evidence record not found." });
+      return;
+    }
+    const before = cur.rows[0];
+    const reviewer = actorLabel(user);
+
+    const nextVerificationStatus = decision === "approve" ? "Verified" : "Rejected";
+    const nextReason =
+      decision === "approve"
+        ? (notes ? `Approved by ${reviewer}: ${notes}` : `Approved by ${reviewer} via manual review.`)
+        : `Rejected by ${reviewer}: ${notes}`;
+
+    const evUpdated = await query(
+      `UPDATE evidence_files
+       SET verification_status = $1, verification_reason = $2, verified_at = NOW()
+       WHERE id = $3
+       RETURNING id, assignment_id, storage_key, original_name, mime_type, size_bytes,
+                 TO_CHAR(submitted_completion_date, 'YYYY-MM-DD') AS submitted_completion_date,
+                 verification_status, verification_reason, uploaded_by, uploaded_at, verified_at`,
+      [nextVerificationStatus, nextReason, id]
+    );
+
+    let updatedAssignment: Record<string, any>;
+    if (decision === "approve") {
+      const asgRes = await query(
+        `UPDATE assignments
+         SET status = 'Completed', completion_date = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, status, TO_CHAR(completion_date, 'YYYY-MM-DD') AS completion_date, remarks`,
+        [before.submitted_completion_date, before.assignment_id]
+      );
+      updatedAssignment = asgRes.rows[0];
+    } else if (before.assignment_status === "Completed") {
+      const asgRes = await query(
+        `UPDATE assignments
+         SET status = 'In Progress', completion_date = NULL, updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, status, TO_CHAR(completion_date, 'YYYY-MM-DD') AS completion_date, remarks`,
+        [before.assignment_id]
+      );
+      updatedAssignment = asgRes.rows[0];
+    } else {
+      updatedAssignment = {
+        id: Number(before.assignment_id),
+        status: before.assignment_status,
+        completion_date: before.assignment_completion_date,
+        remarks: before.assignment_remarks
+      };
+    }
+
+    await logAudit(
+      reviewer,
+      decision === "approve" ? "EVIDENCE_APPROVED" : "EVIDENCE_REJECTED",
+      "evidence",
+      id,
+      {
+        verification_status: before.verification_status,
+        verification_reason: before.verification_reason,
+        assignment_status: before.assignment_status,
+        completion_date: before.assignment_completion_date
+      },
+      {
+        verification_status: nextVerificationStatus,
+        verification_reason: nextReason,
+        assignment_status: updatedAssignment.status,
+        completion_date: updatedAssignment.completion_date,
+        assignment_id: before.assignment_id
+      },
+      decision === "approve"
+        ? `Approved evidence #${id} for "${before.training_name}"${notes ? `: ${notes}` : " via manual review."}`
+        : `Rejected evidence #${id} for "${before.training_name}": ${notes}`
+    );
+
+    const row = evUpdated.rows[0];
+    const signed = createSignedViewToken(Number(row.id), String(row.storage_key), String(row.mime_type), String(row.original_name));
+    res.json({
+      evidence: { ...row, signed_view_url: `/api/evidence/file/${signed.token}`, expires_at: signed.expiresAt },
+      assignment: updatedAssignment
+    });
   } catch (err) {
     next(err);
   }

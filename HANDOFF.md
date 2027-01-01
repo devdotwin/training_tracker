@@ -2,10 +2,10 @@
 
 ## 1. Project Folder Structure
 
-Root: `C:\AntiGravity_projects\guides_joshuadablo\first_project`
+Root: `c:\Users\beant\Documents\Projects\training_tracker`
 
 ```text
-first_project/
+training_tracker/
 ├── SPEC.md                              # Authoritative V1 product, RBAC, UI, and validation specification
 ├── HANDOFF.md                           # Session handoff & runbook for the next agent
 ├── README.md                            # Project overview & quickstart
@@ -15,7 +15,8 @@ first_project/
 │   ├── schema.sql                       # PostgreSQL schema (tables, FKs, CHECKs, case-insensitive unique indexes)
 │   └── migrations/
 │       ├── 001_simplify_roles.sql       # Enforces two-role CHECK ('admin', 'employee')
-│       └── 002_validation_constraints.sql # Case-insensitive unique indexes (teams/eid/email) + 8-category CHECK
+│       ├── 002_validation_constraints.sql # Case-insensitive unique indexes (teams/eid/email) + 8-category CHECK
+│       └── 003_evidence_rejected_status.sql # Adds 'Rejected' verification_status for Admin manual review
 ├── backend/                             # Node.js + Express + TypeScript REST API (port 4000)
 │   ├── Dockerfile
 │   ├── package.json                     # Scripts: start, dev, build, typecheck, test
@@ -81,25 +82,29 @@ first_project/
   - Case-insensitive uniqueness enforced in API and DB indexes for `(fiscal_year, LOWER(name))` on trainings, `LOWER(name)` on teams, and `LOWER(eid)` / `LOWER(email)` on employees (`409`).
   - Calendar-accurate `YYYY-MM-DD` validation (rejects impossible dates like `2026-02-30`), required completion date whenever status is `Completed`, active-team checks preventing assigning resources to archived teams, and evidence upload checks enforcing `5 MB` max size + `.png/.jpg/.jpeg/.pdf` extension + MIME + magic-byte file signature headers.
   - Inline field-level error messages + server-to-field error mapping + dirty-state Save button disabling across all 5 frontend forms.
-  - Verified with `npm --prefix backend test` (15/15 passing), `npm --prefix backend run build` (exit 0), `npm --prefix frontend run build` (exit 0), and `python verifier/test_verifier.py` (4/4 passing).
+  - Verified with `npm --prefix backend test` (17/17 passing with `PYTHON_BIN` pointing to Python 3.14), `npm --prefix backend run build` (exit 0), `npm --prefix frontend run build` (exit 0), and `python -W default -m py_compile verifier/verify_evidence.py` (exit 0).
+- **Admin Manual Review for Flagged Evidence (`Needs Review`):**
+  - Added migration `003_evidence_rejected_status.sql` and updated `db/schema.sql` to allow `verification_status = 'Rejected'`.
+  - Added `PATCH /api/evidence/:id/review` (`admin` only): **Approve** transitions evidence to `Verified`, auto-completes the assignment with `submitted_completion_date`, and logs `EVIDENCE_APPROVED`; **Reject** requires review notes, sets evidence to `Rejected` (reverting a `Completed` assignment to `In Progress` if needed), clears the Verification Queue, and logs `EVIDENCE_REJECTED`.
+  - Updated `GET /api/dashboard` `flaggedForReview` query to evaluate each assignment's latest evidence row (`LATERAL`).
+  - Added inline Admin **Approve & Complete** / **Reject** controls in `EvidenceGalleryView.tsx` and `AssignmentModal.tsx`, `Rejected` filter/badges across views, and wrapped `.subnav-inner` tabs to avoid narrow-viewport clipping.
 
 ---
 
 ## 3. Known Issues / Remaining Minor Cleanups
 
-No broken features or partial work in progress. All dev servers were stopped cleanly before handoff (ports `4000`, `5173`, `8001` verified free). Two minor non-blocking housekeeping items remain:
-1. `docker-compose.yml` line 37 still has placeholder `***` in `DATABASE_URL: "postgres://tracker:***@postgres:5432/training_tracker"` instead of `tracker_dev_password` (local PGlite dev is unaffected, but Docker Compose `api` container needs this updated to connect to `postgres`), and `README.md` line 12 references `backend/src/storage.js` instead of `backend/src/storage.ts`.
-2. `verifier/verify_evidence.py` line 116 triggers a harmless `ResourceWarning: unclosed file` when `Image.open(file_path)` is called without a `with` context manager during `python verifier/test_verifier.py`.
+No broken features or partial work in progress. All dev servers were stopped cleanly before handoff.
+1. On this machine, `python` is not on `PATH` (only WindowsApps alias); Python 3.14 is located at `C:\Users\beant\AppData\Roaming\uv\python\cpython-3.14-windows-x86_64-none\python.exe` without `Pillow` installed yet, so `verifier/test_verifier.py` needs Pillow (or a venv with `verifier/requirements.txt`) to run its PNG metadata test locally.
 
 ---
 
 ## 4. Exact Commands to Run & Test Locally
 
-Run all commands from `C:\AntiGravity_projects\guides_joshuadablo\first_project`:
+Run all commands from `c:\Users\beant\Documents\Projects\training_tracker`:
 
 1. **Database:**
    - **Zero-Docker local mode (default):** No separate DB process needed. Starting the backend automatically initializes embedded PostgreSQL (PGlite) in `data/pgdata/`, applies `db/schema.sql` + `db/migrations/*.sql`, and seeds corporate demo data if empty.
-   - **External PostgreSQL (optional):** Set `DATABASE_URL=postgres://user:pass@localhost:5432/training_tracker` before starting the backend (or run `docker compose up --build` after fixing the password placeholder noted above).
+   - **External PostgreSQL (optional):** Set `DATABASE_URL=postgres://user:pass@localhost:5432/training_tracker` before starting the backend (or run `docker compose up --build`).
 
 2. **Start Backend API (`http://127.0.0.1:4000`):**
    ```bash
@@ -131,8 +136,7 @@ Run all commands from `C:\AntiGravity_projects\guides_joshuadablo\first_project`
 
 ## 5. Next 1–2 Concrete Tasks
 
-1. **Fix Docker Compose & Verifier File-Handle Cleanup:**
-   - Update `docker-compose.yml` line 37 `DATABASE_URL` password from `***` to `tracker_dev_password` and update `README.md` line 12 (`storage.js` -> `storage.ts`).
-   - Wrap `Image.open(file_path)` in a `with Image.open(file_path) as img:` block in `verifier/verify_evidence.py` so `python verifier/test_verifier.py` runs with zero `ResourceWarning` output.
-2. **Admin Manual Review Action for Flagged Evidence ("Needs Review"):**
-   - In **All Certifications (`EvidenceGalleryView.tsx`)** and/or **Assignment Modal (`AssignmentModal.tsx`)**, add a one-click Admin **Approve / Reject Flagged Evidence** action (`PATCH /api/evidence/:id/review`) that transitions a `"Needs Review"` certificate to `"Verified"` (auto-completing the assignment and logging an Admin audit entry) or `"Needs Review"` with updated admin review notes.
+1. **Phase 2 — Bulk Assign Trainings (Admin):**
+   - Add a bulk assignment endpoint (`POST /api/assignments/bulk`) and UI option in `DashboardTrackerView.tsx` to assign a training to an entire active team or all active employees in one click, skipping existing duplicates cleanly and logging a summary audit entry.
+2. **Phase 2 — Scale & Audit Log Usability (10,000+ Records):**
+   - Add a synthetic 10k-row seed/benchmark script to validate paging, filtering, sorting, and dashboard latency, plus search/actor/entity filters and pagination in `AuditLogView.tsx`.

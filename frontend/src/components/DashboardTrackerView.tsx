@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, extractFieldErrors } from "../api.ts";
 import type { AssignmentRow, DashboardData, Employee, Team, Training, User } from "../types.ts";
-import { FISCAL_YEARS, STATUSES, categoryClass, formatDate, isPastDue, statusClass } from "./helpers.ts";
+import { FISCAL_YEARS, STATUSES, categoryClass, formatDate, isPastDue, statusClass, verificationClass } from "./helpers.ts";
 import AssignmentModal from "./AssignmentModal.tsx";
 
 interface TrackerFilters {
@@ -351,7 +351,7 @@ export default function DashboardTrackerView({ user }: { user: User }): React.Re
                       <td>
                         {a.evidence_id ? (
                           <div className="verify-cell">
-                            <span className={`badge ${a.verification_status === "Verified" ? "b-Completed" : "b-Flagged"}`} title={a.verification_reason || ""}>
+                            <span className={`badge ${verificationClass(a.verification_status)}`} title={a.verification_reason || ""}>
                               {a.verification_status}
                             </span>
                             {a.signed_view_url && (

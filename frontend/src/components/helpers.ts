@@ -74,6 +74,13 @@ export function statusClass(status: string): string {
   return "b-NotStarted";
 }
 
+export function verificationClass(status: string | null | undefined): string {
+  if (status === "Verified") return "b-Completed";
+  if (status === "Needs Review") return "b-Flagged";
+  if (status === "Rejected") return "b-Rejected";
+  return "b-NotStarted";
+}
+
 export function categoryClass(category: string): string {
   if (category === "Workday") return "cat-Workday";
   if (category === "Ethics and Compliance") return "cat-Ethics";

@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS evidence_files (
   size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
   submitted_completion_date DATE NOT NULL,
   verification_status TEXT NOT NULL DEFAULT 'Pending'
-    CHECK (verification_status IN ('Pending', 'Verified', 'Needs Review')),
+    CHECK (verification_status IN ('Pending', 'Verified', 'Needs Review', 'Rejected')),
   verification_reason TEXT NOT NULL DEFAULT '',
   training_match BOOLEAN,
   date_match BOOLEAN,

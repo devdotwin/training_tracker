@@ -1,12 +1,14 @@
 import type {
   AssignmentRow,
+  AssignmentStatus,
   AuditLogEntry,
   DashboardData,
   Employee,
   EvidenceItem,
   Team,
   Training,
-  User
+  User,
+  VerificationStatus
 } from "./types.ts";
 
 let currentDevEid = localStorage.getItem("tl_dev_eid") || "EID-1002";
@@ -101,7 +103,13 @@ export const api = {
     fd.append("file", file);
     fd.append("completion_date", completionDate);
     return request<{
-      evidence: { signed_view_url: string };
+      evidence: {
+        id: number;
+        original_name: string;
+        verification_status: VerificationStatus;
+        verification_reason: string;
+        signed_view_url: string;
+      };
       verification: { passed: boolean; reason: string };
       autoCompleted: boolean;
     }>(`/api/assignments/${id}/evidence`, { method: "POST", body: fd });
@@ -110,6 +118,11 @@ export const api = {
     const qs = new URLSearchParams(params);
     return request<{ items: EvidenceItem[] }>(`/api/evidence?${qs.toString()}`);
   },
+  reviewEvidence: (id: number, body: { decision: "approve" | "reject"; notes?: string }) =>
+    request<{
+      evidence: EvidenceItem;
+      assignment: { id: number; status: AssignmentStatus; completion_date: string | null; remarks: string };
+    }>(`/api/evidence/${id}/review`, { method: "PATCH", body: JSON.stringify(body) }),
   getTeams: (includeArchived = false) => request<{ teams: Team[] }>(`/api/teams?includeArchived=${includeArchived}`),
   createTeam: (body: Partial<Team>) => request<{ team: Team }>("/api/teams", { method: "POST", body: JSON.stringify(body) }),
   updateTeam: (id: number, body: Partial<Team>) =>

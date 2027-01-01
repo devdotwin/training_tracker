@@ -9,7 +9,7 @@ Scalable full-stack replacement for a Power Apps + SharePoint Training Tracker b
   - Uses `pg.Pool` when `DATABASE_URL` is set (Docker Compose / cloud Postgres).
   - Automatically falls back to embedded PostgreSQL (`@electric-sql/pglite`) persisted to `data/pgdata/` for zero-Docker local dev.
 - **Automated Evidence Verifier (`verifier/verify_evidence.py`):** Python FastAPI service + CLI that extracts text from PDFs and PNG/JPG images, fuzzy-matches the assigned training name, verifies any detected date against the user-picked completion date, and either auto-completes the assignment or flags it for manual Admin review.
-- **Private Storage (`backend/src/storage.js`):** Local private storage adapter (`storage/`) with HMAC-SHA256 5-minute expiring signed view links, ready to swap to private S3.
+- **Private Storage (`backend/src/storage.ts`):** Local private storage adapter (`storage/`) with HMAC-SHA256 5-minute expiring signed view links, ready to swap to private S3.
 
 ## Quick Start (Local Dev — No Docker Required)
 1. Start the Python Verifier (optional — the Node API also falls back to calling `verify_evidence.py` directly):

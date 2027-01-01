@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, extractFieldErrors } from "../api.ts";
-import type { AssignmentRow, AssignmentStatus, User } from "../types.ts";
+import type { AssignmentRow, AssignmentStatus, User, VerificationStatus } from "../types.ts";
 import { STATUSES, isValidIsoDate, validateEvidenceFileClient } from "./helpers.ts";
 
 interface Props {
@@ -10,7 +10,7 @@ interface Props {
   onSaved: () => void;
 }
 
-export default function AssignmentModal({ assignment, onClose, onSaved }: Props): React.ReactElement {
+export default function AssignmentModal({ assignment, user, onClose, onSaved }: Props): React.ReactElement {
   const [status, setStatus] = useState<AssignmentStatus>(assignment.status);
   const [completionDate, setCompletionDate] = useState(assignment.completion_date || "");
   const [remarks, setRemarks] = useState(assignment.remarks || "");
@@ -19,6 +19,22 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
     completion_date: assignment.completion_date || "",
     remarks: assignment.remarks || ""
   });
+  const [latestEvidence, setLatestEvidence] = useState<{
+    id: number | null;
+    name: string | null;
+    status: VerificationStatus | null;
+    reason: string | null;
+    signedUrl: string | null;
+  }>({
+    id: assignment.evidence_id,
+    name: assignment.evidence_name,
+    status: assignment.verification_status,
+    reason: assignment.verification_reason,
+    signedUrl: assignment.signed_view_url
+  });
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [reviewNoteErr, setReviewNoteErr] = useState("");
+  const [reviewing, setReviewing] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [evidenceDate, setEvidenceDate] = useState(assignment.completion_date || new Date().toISOString().slice(0, 10));
   const [saving, setSaving] = useState(false);
@@ -121,6 +137,15 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
       setFile(null);
       setEvTouched({});
       if (fileInputRef.current) fileInputRef.current.value = "";
+      setLatestEvidence({
+        id: res.evidence.id,
+        name: res.evidence.original_name,
+        status: res.evidence.verification_status,
+        reason: res.evidence.verification_reason,
+        signedUrl: res.evidence.signed_view_url
+      });
+      setReviewNotes("");
+      setReviewNoteErr("");
       if (res.autoCompleted) {
         setStatus("Completed");
         setCompletionDate(cleanDate);
@@ -138,7 +163,51 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
     }
   }
 
-  const latestAlertClass = assignment.verification_status === "Needs Review" ? "alert-err" : "alert-ok";
+  async function handleAdminReview(decision: "approve" | "reject"): Promise<void> {
+    if (!latestEvidence.id || reviewing) return;
+    const cleanNotes = reviewNotes.trim();
+    if (decision === "reject" && !cleanNotes) {
+      setReviewNoteErr("Review notes are required when rejecting evidence.");
+      return;
+    }
+    setReviewNoteErr("");
+    setEvMsg(null);
+    setReviewing(true);
+    try {
+      const res = await api.reviewEvidence(latestEvidence.id, { decision, notes: cleanNotes });
+      setLatestEvidence({
+        id: res.evidence.id,
+        name: res.evidence.original_name,
+        status: res.evidence.verification_status,
+        reason: res.evidence.verification_reason,
+        signedUrl: res.evidence.signed_view_url
+      });
+      setStatus(res.assignment.status);
+      setCompletionDate(res.assignment.completion_date || "");
+      setSavedBaseline((prev) => ({
+        ...prev,
+        status: res.assignment.status,
+        completion_date: res.assignment.completion_date || ""
+      }));
+      setReviewNotes("");
+      setEvMsg({
+        type: "ok",
+        text:
+          decision === "approve"
+            ? "Evidence approved — assignment marked Completed and logged."
+            : "Evidence rejected — cleared from Verification Queue and logged."
+      });
+      onSaved();
+    } catch (err) {
+      const fieldErrs = extractFieldErrors(err);
+      if (fieldErrs.notes) setReviewNoteErr(fieldErrs.notes);
+      else setEvMsg({ type: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReviewing(false);
+    }
+  }
+
+  const latestAlertClass = latestEvidence.status === "Verified" ? "alert-ok" : "alert-err";
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="asgModalTitle" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -219,15 +288,58 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
             Upload PNG, JPG, or PDF (max 5 MB). Automated OCR/PDF verification checks the training name &amp; completion date, auto-completing on pass or flagging mismatches for Admin review.
           </div>
 
-          {assignment.signed_view_url && (
+          {latestEvidence.signedUrl && (
             <div className={`alert ${latestAlertClass}`} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <span>Latest file: <strong>{assignment.evidence_name}</strong> ({assignment.verification_status})</span>
-              <a className="ext-link" href={assignment.signed_view_url} target="_blank" rel="noopener noreferrer">
+              <div>
+                <span>Latest file: <strong>{latestEvidence.name}</strong> ({latestEvidence.status})</span>
+                {latestEvidence.reason && (
+                  <div style={{ fontSize: 12, marginTop: 3 }}>{latestEvidence.reason}</div>
+                )}
+              </div>
+              <a className="ext-link" href={latestEvidence.signedUrl} target="_blank" rel="noopener noreferrer">
                 Open (5m link)
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
                   <path d="M9 18l6-6-6-6" />
                 </svg>
               </a>
+            </div>
+          )}
+
+          {user.role === "admin" && latestEvidence.id && latestEvidence.status === "Needs Review" && (
+            <div className="review-panel" style={{ marginBottom: 12 }} aria-label="Admin manual evidence review">
+              <label className="lbl" htmlFor="mAdminReviewNotes">Admin Manual Review Note</label>
+              <input
+                id="mAdminReviewNotes"
+                type="text"
+                className={`input input-full ${reviewNoteErr ? "is-invalid" : ""}`}
+                placeholder="Optional to approve; required to reject..."
+                value={reviewNotes}
+                disabled={reviewing}
+                aria-invalid={Boolean(reviewNoteErr)}
+                onChange={(e) => {
+                  setReviewNotes(e.target.value);
+                  if (reviewNoteErr) setReviewNoteErr("");
+                }}
+              />
+              {reviewNoteErr && <div className="field-err" role="alert">{reviewNoteErr}</div>}
+              <div className="review-actions">
+                <button
+                  type="button"
+                  className="btn btn-ok btn-sm"
+                  disabled={reviewing}
+                  onClick={() => void handleAdminReview("approve")}
+                >
+                  {reviewing ? "Saving..." : "Approve & Complete"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={reviewing}
+                  onClick={() => void handleAdminReview("reject")}
+                >
+                  Reject Evidence
+                </button>
+              </div>
             </div>
           )}
 
