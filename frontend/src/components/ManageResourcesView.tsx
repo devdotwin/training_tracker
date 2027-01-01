@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api } from "../api.ts";
+import { api, extractFieldErrors } from "../api.ts";
 import type { Employee, Role, Team, User } from "../types.ts";
-import { ROLES, roleLabel } from "./helpers.ts";
+import { ROLES, isValidEmail, roleLabel } from "./helpers.ts";
 
 type SortCol = "name" | "eid" | "email" | "team" | "role" | "active";
 
@@ -28,6 +28,8 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [newErr, setNewErr] = useState("");
+  const [newTouched, setNewTouched] = useState<Record<string, boolean>>({});
+  const [newServerErrors, setNewServerErrors] = useState<Record<string, string>>({});
   const [teamQuery, setTeamQuery] = useState("");
   const [teamMenuOpen, setTeamMenuOpen] = useState(false);
   const [newForm, setNewForm] = useState<{ name: string; eid: string; team_id: string; status: "" | "Active" | "Inactive" }>({
@@ -134,10 +136,29 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
   const adminCount = rows.filter((r) => r.role === "admin").length;
   const hasFilters = q.trim() !== "" || teamId !== "all" || statusFilter !== "all";
 
-  const isNewValid =
-    newForm.name.trim().length > 0 &&
-    newForm.eid.trim().length > 0 &&
-    (newForm.status === "Active" || newForm.status === "Inactive");
+  const newClientErrors: Record<string, string> = {};
+  const trimmedNewName = newForm.name.trim();
+  const trimmedNewEid = newForm.eid.trim();
+  const trimmedTeamQuery = teamQuery.trim();
+  if (!trimmedNewName) {
+    newClientErrors.name = "FullName is required.";
+  }
+  if (!trimmedNewEid) {
+    newClientErrors.eid = "Resource EID is required.";
+  } else if (rows.some((r) => r.eid.trim().toLowerCase() === trimmedNewEid.toLowerCase())) {
+    newClientErrors.eid = "A resource with that Resource EID already exists.";
+  }
+  if (trimmedTeamQuery && !newForm.team_id) {
+    newClientErrors.team_id = "Select an active team from the list or leave Team blank.";
+  }
+  if (newForm.status !== "Active" && newForm.status !== "Inactive") {
+    newClientErrors.status = "ResourceStatus must be Active or Inactive.";
+  }
+
+  const newFieldErr = (key: string): string =>
+    newServerErrors[key] || (newTouched[key] ? newClientErrors[key] || "" : "");
+
+  const isNewValid = Object.keys(newClientErrors).length === 0;
 
   const filteredModalTeams = useMemo(() => {
     const qLower = teamQuery.trim().toLowerCase();
@@ -147,6 +168,8 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
 
   function openNewModal(): void {
     setNewErr("");
+    setNewTouched({});
+    setNewServerErrors({});
     setTeamQuery("");
     setTeamMenuOpen(false);
     setNewForm({ name: "", eid: "", team_id: "", status: "Active" });
@@ -158,9 +181,34 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
     setNewOpen(false);
   }
 
-  const dirtyRowsValid = rows
-    .filter((r) => dirtyIds.has(r.id))
-    .every((r) => r.name.trim().length > 0 && r.eid.trim().length > 0 && r.email.trim().includes("@"));
+  const rowErrorsById = useMemo(() => {
+    const map = new Map<number, Record<string, string>>();
+    for (const r of rows) {
+      if (!dirtyIds.has(r.id)) continue;
+      const errs: Record<string, string> = {};
+      const nameTrim = r.name.trim();
+      const eidTrim = r.eid.trim();
+      const emailTrim = r.email.trim().toLowerCase();
+      if (!nameTrim) errs.name = "FullName is required.";
+      if (!eidTrim) {
+        errs.eid = "Resource EID is required.";
+      } else if (rows.some((o) => o.id !== r.id && o.eid.trim().toLowerCase() === eidTrim.toLowerCase())) {
+        errs.eid = "Duplicate Resource EID (case-insensitive).";
+      }
+      if (!emailTrim || !isValidEmail(emailTrim)) {
+        errs.email = "Enter a valid email address.";
+      } else if (rows.some((o) => o.id !== r.id && o.email.trim().toLowerCase() === emailTrim)) {
+        errs.email = "Duplicate email address.";
+      }
+      if (!ROLES.includes(r.role)) {
+        errs.role = "Role must be Admin or Employee.";
+      }
+      if (Object.keys(errs).length > 0) map.set(r.id, errs);
+    }
+    return map;
+  }, [rows, dirtyIds]);
+
+  const dirtyRowsValid = rowErrorsById.size === 0;
 
   async function handleSaveChanges(): Promise<void> {
     if (saving || !dirtyRowsValid) return;
@@ -175,9 +223,9 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
       for (const r of toSave) {
         await api.updateEmployee(r.id, {
           role: r.role,
-          name: r.name,
-          eid: r.eid,
-          email: r.email,
+          name: r.name.trim(),
+          eid: r.eid.trim(),
+          email: r.email.trim().toLowerCase(),
           team_id: r.team_id,
           active: r.active
         });
@@ -199,8 +247,10 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
 
   async function handleCreate(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    setNewTouched({ name: true, eid: true, team_id: true, status: true });
     if (!isNewValid || saving) return;
     setNewErr("");
+    setNewServerErrors({});
     setMsg(null);
     setSaving(true);
     try {
@@ -217,6 +267,7 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
       setMsg({ type: "ok", text: "Resource added and logged." });
       await load();
     } catch (err) {
+      setNewServerErrors(extractFieldErrors(err));
       setNewErr(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
@@ -337,7 +388,10 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                 </tr>
               </thead>
               <tbody>
-                {visibleRows.map((r) => (
+                {visibleRows.map((r) => {
+                  const rowErrs = rowErrorsById.get(r.id) || {};
+                  const hasActiveTeamOption = teams.some((t) => t.id === r.team_id);
+                  return (
                   <tr key={r.id} className={dirtyIds.has(r.id) ? "row-dirty" : ""}>
                     <td>
                       <div className="emp-cell">
@@ -345,31 +399,40 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                           {initials(r.name)}
                         </span>
                         <input
-                          className="cell-input is-name"
+                          className={`cell-input is-name ${rowErrs.name ? "is-invalid" : ""}`}
                           value={r.name}
                           disabled={!canEdit}
                           onChange={(e) => editRow(r.id, { name: e.target.value })}
                           aria-label={`Resource name for ${r.eid}`}
+                          aria-invalid={Boolean(rowErrs.name)}
+                          title={rowErrs.name || ""}
                         />
                       </div>
+                      {rowErrs.name && <div className="field-err" role="alert">{rowErrs.name}</div>}
                     </td>
                     <td>
                       <input
-                        className="cell-input is-mono"
+                        className={`cell-input is-mono ${rowErrs.eid ? "is-invalid" : ""}`}
                         value={r.eid}
                         disabled={!canEdit}
                         onChange={(e) => editRow(r.id, { eid: e.target.value })}
                         aria-label={`Resource EID for ${r.name}`}
+                        aria-invalid={Boolean(rowErrs.eid)}
+                        title={rowErrs.eid || ""}
                       />
+                      {rowErrs.eid && <div className="field-err" role="alert">{rowErrs.eid}</div>}
                     </td>
                     <td>
                       <input
-                        className="cell-input is-email"
+                        className={`cell-input is-email ${rowErrs.email ? "is-invalid" : ""}`}
                         value={r.email}
                         disabled={!canEdit}
                         onChange={(e) => editRow(r.id, { email: e.target.value })}
                         aria-label={`Email for ${r.name}`}
+                        aria-invalid={Boolean(rowErrs.email)}
+                        title={rowErrs.email || ""}
                       />
+                      {rowErrs.email && <div className="field-err" role="alert">{rowErrs.email}</div>}
                     </td>
                     <td>
                       <select
@@ -379,19 +442,24 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                         onChange={(e) => editRow(r.id, { team_id: Number(e.target.value) })}
                         aria-label={`Team for ${r.name}`}
                       >
+                        {!hasActiveTeamOption && (
+                          <option value={String(r.team_id)} disabled>{r.team_name} (Archived)</option>
+                        )}
                         {teams.map((t) => <option key={t.id} value={String(t.id)}>{t.name}</option>)}
                       </select>
                     </td>
                     <td>
                       <select
-                        className="cell-select is-role"
+                        className={`cell-select is-role ${rowErrs.role ? "is-invalid" : ""}`}
                         value={r.role}
                         disabled={!canEdit}
                         onChange={(e) => editRow(r.id, { role: e.target.value as Role })}
                         aria-label={`Role for ${r.name}`}
+                        aria-invalid={Boolean(rowErrs.role)}
                       >
                         {ROLES.map((role) => <option key={role} value={role}>{roleLabel(role)}</option>)}
                       </select>
+                      {rowErrs.role && <div className="field-err" role="alert">{rowErrs.role}</div>}
                     </td>
                     <td>
                       <button
@@ -406,7 +474,8 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -425,18 +494,24 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
               </button>
             </div>
             {newErr && <div className="alert alert-err" role="alert">{newErr}</div>}
-            <form onSubmit={(e) => void handleCreate(e)}>
+            <form noValidate onSubmit={(e) => void handleCreate(e)}>
               <div className="field">
                 <label className="lbl" htmlFor="neName">FullName *</label>
                 <input
                   id="neName"
                   type="text"
-                  className="input input-full"
+                  className={`input input-full ${newFieldErr("name") ? "is-invalid" : ""}`}
                   placeholder="Enter a Name or Email Address"
                   value={newForm.name}
-                  onChange={(e) => setNewForm({ ...newForm, name: e.target.value })}
+                  onChange={(e) => {
+                    setNewForm({ ...newForm, name: e.target.value });
+                    if (newServerErrors.name) setNewServerErrors((p) => ({ ...p, name: "" }));
+                  }}
+                  onBlur={() => setNewTouched((p) => ({ ...p, name: true }))}
+                  aria-invalid={Boolean(newFieldErr("name"))}
                   required
                 />
+                {newFieldErr("name") && <div className="field-err" role="alert">{newFieldErr("name")}</div>}
               </div>
 
               <div className="field">
@@ -444,12 +519,18 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                 <input
                   id="neEid"
                   type="text"
-                  className="input input-full"
+                  className={`input input-full ${newFieldErr("eid") ? "is-invalid" : ""}`}
                   placeholder="Enter Resource EID"
                   value={newForm.eid}
-                  onChange={(e) => setNewForm({ ...newForm, eid: e.target.value })}
+                  onChange={(e) => {
+                    setNewForm({ ...newForm, eid: e.target.value });
+                    if (newServerErrors.eid) setNewServerErrors((p) => ({ ...p, eid: "" }));
+                  }}
+                  onBlur={() => setNewTouched((p) => ({ ...p, eid: true }))}
+                  aria-invalid={Boolean(newFieldErr("eid"))}
                   required
                 />
+                {newFieldErr("eid") && <div className="field-err" role="alert">{newFieldErr("eid")}</div>}
               </div>
 
               <div className="field">
@@ -462,16 +543,21 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                     aria-expanded={teamMenuOpen}
                     aria-controls="neTeamList"
                     aria-autocomplete="list"
-                    className="input input-full"
+                    aria-invalid={Boolean(newFieldErr("team_id"))}
+                    className={`input input-full ${newFieldErr("team_id") ? "is-invalid" : ""}`}
                     placeholder="Find items"
                     value={teamQuery}
                     onFocus={() => setTeamMenuOpen(true)}
                     onChange={(e) => {
                       setTeamQuery(e.target.value);
                       setNewForm((f) => ({ ...f, team_id: "" }));
+                      if (newServerErrors.team_id) setNewServerErrors((p) => ({ ...p, team_id: "" }));
                       setTeamMenuOpen(true);
                     }}
-                    onBlur={() => setTimeout(() => setTeamMenuOpen(false), 150)}
+                    onBlur={() => {
+                      setNewTouched((p) => ({ ...p, team_id: true }));
+                      setTimeout(() => setTeamMenuOpen(false), 150);
+                    }}
                   />
                   {teamMenuOpen && (
                     <div id="neTeamList" className="combo-menu" role="listbox">
@@ -489,6 +575,7 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                               e.preventDefault();
                               setNewForm((f) => ({ ...f, team_id: String(t.id) }));
                               setTeamQuery(t.name);
+                              if (newServerErrors.team_id) setNewServerErrors((p) => ({ ...p, team_id: "" }));
                               setTeamMenuOpen(false);
                             }}
                           >
@@ -499,21 +586,28 @@ export default function ManageResourcesView({ user }: { user: User }): React.Rea
                     </div>
                   )}
                 </div>
+                {newFieldErr("team_id") && <div className="field-err" role="alert">{newFieldErr("team_id")}</div>}
               </div>
 
               <div className="field">
                 <label className="lbl" htmlFor="neStatus">ResourceStatus *</label>
                 <select
                   id="neStatus"
-                  className="select input-full"
+                  className={`select input-full ${newFieldErr("status") ? "is-invalid" : ""}`}
                   value={newForm.status}
-                  onChange={(e) => setNewForm({ ...newForm, status: e.target.value as "" | "Active" | "Inactive" })}
+                  onChange={(e) => {
+                    setNewForm({ ...newForm, status: e.target.value as "" | "Active" | "Inactive" });
+                    if (newServerErrors.status) setNewServerErrors((p) => ({ ...p, status: "" }));
+                  }}
+                  onBlur={() => setNewTouched((p) => ({ ...p, status: true }))}
+                  aria-invalid={Boolean(newFieldErr("status"))}
                   required
                 >
                   <option value="">Find items</option>
                   <option value="Active">Active</option>
                   <option value="Inactive">Inactive</option>
                 </select>
+                {newFieldErr("status") && <div className="field-err" role="alert">{newFieldErr("status")}</div>}
               </div>
 
               <div className="modal-foot">

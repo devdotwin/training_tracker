@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api } from "../api.ts";
+import { api, extractFieldErrors } from "../api.ts";
 import type { AssignmentRow, DashboardData, Employee, Team, Training, User } from "../types.ts";
 import { FISCAL_YEARS, STATUSES, categoryClass, formatDate, isPastDue, statusClass } from "./helpers.ts";
 import AssignmentModal from "./AssignmentModal.tsx";
@@ -42,6 +42,8 @@ export default function DashboardTrackerView({ user }: { user: User }): React.Re
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignForm, setAssignForm] = useState({ employee_id: "", training_id: "", remarks: "" });
   const [assignErr, setAssignErr] = useState("");
+  const [assignTouched, setAssignTouched] = useState<Record<string, boolean>>({});
+  const [assignServerErrs, setAssignServerErrs] = useState<Record<string, string>>({});
   const [assignSaving, setAssignSaving] = useState(false);
   const [assignMsg, setAssignMsg] = useState("");
   const [copied, setCopied] = useState(false);
@@ -106,25 +108,35 @@ export default function DashboardTrackerView({ user }: { user: User }): React.Re
     else updateFilters({ sort: col, dir: "asc" });
   }
 
-  const isAssignValid = assignForm.employee_id !== "" && assignForm.training_id !== "";
+  const assignClientErrs: Record<string, string> = {};
+  if (!assignForm.employee_id) assignClientErrs.employee_id = "Please select an employee.";
+  if (!assignForm.training_id) assignClientErrs.training_id = "Please select a training module.";
+  const assignFieldErr = (key: string): string =>
+    assignServerErrs[key] || (assignTouched[key] ? assignClientErrs[key] || "" : "");
+
+  const isAssignValid = Object.keys(assignClientErrs).length === 0;
 
   async function handleAssignSubmit(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    setAssignTouched({ employee_id: true, training_id: true });
     if (!isAssignValid || assignSaving) return;
     setAssignErr("");
+    setAssignServerErrs({});
     setAssignMsg("");
     setAssignSaving(true);
     try {
       await api.createAssignment({
         employee_id: Number(assignForm.employee_id),
         training_id: Number(assignForm.training_id),
-        remarks: assignForm.remarks
+        remarks: assignForm.remarks.trim()
       });
       setAssignOpen(false);
+      setAssignTouched({});
       setAssignForm({ employee_id: "", training_id: "", remarks: "" });
       setAssignMsg("Training assignment created and logged.");
       await loadAll();
     } catch (err) {
+      setAssignServerErrs(extractFieldErrors(err));
       setAssignErr(err instanceof Error ? err.message : String(err));
     } finally {
       setAssignSaving(false);
@@ -162,7 +174,7 @@ export default function DashboardTrackerView({ user }: { user: User }): React.Re
           <div className="panel-sub">Track completion across teams and fiscal years · Shareable URL filters</div>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn btn-primary" disabled={!canAssign} onClick={() => { setAssignErr(""); setAssignOpen(true); }}>
+          <button type="button" className="btn btn-primary" disabled={!canAssign} onClick={() => { setAssignErr(""); setAssignTouched({}); setAssignServerErrs({}); setAssignOpen(true); }}>
             + Assign Training
           </button>
           <button type="button" className="btn btn-secondary" onClick={() => { void navigator.clipboard?.writeText(window.location.href).catch(() => {}); setCopied(true); setTimeout(() => setCopied(false), 2000); }}>
@@ -386,20 +398,44 @@ export default function DashboardTrackerView({ user }: { user: User }): React.Re
               </button>
             </div>
             {assignErr && <div className="alert alert-err" role="alert">{assignErr}</div>}
-            <form onSubmit={(e) => void handleAssignSubmit(e)}>
+            <form noValidate onSubmit={(e) => void handleAssignSubmit(e)}>
               <div className="field">
                 <label className="lbl" htmlFor="asgEmp">Employee *</label>
-                <select id="asgEmp" className="select input-full" value={assignForm.employee_id} onChange={(e) => setAssignForm((f) => ({ ...f, employee_id: e.target.value }))} required>
+                <select
+                  id="asgEmp"
+                  className={`select input-full ${assignFieldErr("employee_id") ? "is-invalid" : ""}`}
+                  value={assignForm.employee_id}
+                  onChange={(e) => {
+                    setAssignForm((f) => ({ ...f, employee_id: e.target.value }));
+                    if (assignServerErrs.employee_id) setAssignServerErrs((p) => ({ ...p, employee_id: "" }));
+                  }}
+                  onBlur={() => setAssignTouched((p) => ({ ...p, employee_id: true }))}
+                  aria-invalid={Boolean(assignFieldErr("employee_id"))}
+                  required
+                >
                   <option value="">Select employee...</option>
                   {employees.map((e) => <option key={e.id} value={e.id}>{e.name} ({e.eid} · {e.team_name})</option>)}
                 </select>
+                {assignFieldErr("employee_id") && <div className="field-err" role="alert">{assignFieldErr("employee_id")}</div>}
               </div>
               <div className="field">
                 <label className="lbl" htmlFor="asgTr">Training Module *</label>
-                <select id="asgTr" className="select input-full" value={assignForm.training_id} onChange={(e) => setAssignForm((f) => ({ ...f, training_id: e.target.value }))} required>
+                <select
+                  id="asgTr"
+                  className={`select input-full ${assignFieldErr("training_id") ? "is-invalid" : ""}`}
+                  value={assignForm.training_id}
+                  onChange={(e) => {
+                    setAssignForm((f) => ({ ...f, training_id: e.target.value }));
+                    if (assignServerErrs.training_id) setAssignServerErrs((p) => ({ ...p, training_id: "" }));
+                  }}
+                  onBlur={() => setAssignTouched((p) => ({ ...p, training_id: true }))}
+                  aria-invalid={Boolean(assignFieldErr("training_id"))}
+                  required
+                >
                   <option value="">Select training...</option>
                   {trainings.map((t) => <option key={t.id} value={t.id}>[{t.fiscal_year} · {t.category}] {t.name}</option>)}
                 </select>
+                {assignFieldErr("training_id") && <div className="field-err" role="alert">{assignFieldErr("training_id")}</div>}
               </div>
               <div className="field">
                 <label className="lbl" htmlFor="asgRem">Remarks</label>

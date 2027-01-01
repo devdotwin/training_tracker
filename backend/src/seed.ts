@@ -58,59 +58,62 @@ export async function ensureCorporateTeams(): Promise<void> {
   }
 }
 
+/**
+ * Seeds a small synthetic demo dataset on an empty database.
+ * Uses only the 17 standard corporate teams. Dev switcher accounts:
+ *   EID-1002 Carlos Vega (admin), EID-1042 Jordan Brooks (employee).
+ */
 export async function seedIfEmpty(): Promise<void> {
-  const existing = await query<{ cnt: number }>("SELECT COUNT(*)::int AS cnt FROM teams");
+  const existing = await query<{ cnt: number }>("SELECT COUNT(*)::int AS cnt FROM employees");
   if (existing.rows[0].cnt > 0) return;
 
-  console.log("[SEED] Populating synthetic Workday & Compliance dataset...");
+  console.log("[SEED] Populating synthetic corporate training dataset...");
 
-  const teamsData: Array<[string, string, string, boolean]> = [
-    ["Retail Ops — North", "Maya Lin", "Frontline store and checkout operations", false],
-    ["Customer Experience", "Devon Kim", "Service desk and omnichannel support", false],
-    ["Supply & Fulfillment", "Rachel Cho", "Inventory control and curbside pickup", false],
-    ["Learning & Compliance", "Elena Park", "Program administrators and compliance governance", false],
-    ["Seasonal Pop-Up (FY25)", "Archived", "Historical seasonal unit kept for audit records", true]
-  ];
+  await ensureCorporateTeams();
+  const teamRows = await query<{ id: number; name: string }>("SELECT id, name FROM teams");
   const teamIds: Record<string, number> = {};
-  for (const [name, lead, desc, archived] of teamsData) {
-    const r = await query<{ id: number }>(
-      "INSERT INTO teams (name, manager_lead, description, archived) VALUES ($1,$2,$3,$4) RETURNING id",
-      [name, lead, desc, archived]
-    );
-    teamIds[name] = r.rows[0].id;
+  for (const t of teamRows.rows) teamIds[t.name] = t.id;
+
+  const teamLeads: Array<[string, string, string]> = [
+    ["FinCrime", "Maya Lin", "Financial crime controls and AML operations"],
+    ["Gen AI", "Devon Kim", "Generative AI enablement and governance"],
+    ["NAB - SAS", "Carlos Vega", "Training compliance administration"],
+    ["Testing", "Sofia Alvarez", "Quality engineering and test automation"]
+  ];
+  for (const [name, lead, desc] of teamLeads) {
+    await query("UPDATE teams SET manager_lead = $1, description = $2 WHERE id = $3", [lead, desc, teamIds[name]]);
   }
 
-  const empData: Array<[string, string, string, string, "admin" | "employee", string, boolean]> = [
-    ["EID-1000", "Elena Park", "elena.park@example.com", "Operations Systems Admin", "admin", "Learning & Compliance", true],
-    ["EID-1002", "Carlos Vega", "carlos.vega@example.com", "Compliance Program Admin", "admin", "Learning & Compliance", true],
-    ["EID-1001", "Maya Lin", "maya.lin@example.com", "Operations Manager", "employee", "Retail Ops — North", true],
-    ["EID-1042", "Jordan Brooks", "jordan.brooks@example.com", "Operations Associate", "employee", "Retail Ops — North", true],
-    ["EID-1099", "Samir Patel", "samir.patel@example.com", "Internal Auditor", "employee", "Learning & Compliance", true],
-    ["EID-1018", "Priya Nair", "priya.nair@example.com", "Senior Cashier", "employee", "Retail Ops — North", true],
-    ["EID-1055", "Hannah Okafor", "hannah.okafor@example.com", "Customer Specialist", "employee", "Customer Experience", true],
-    ["EID-1061", "Devon Kim", "devon.kim@example.com", "CX Operations Lead", "employee", "Customer Experience", true],
-    ["EID-1073", "Sofia Alvarez", "sofia.alvarez@example.com", "Fulfillment Coordinator", "employee", "Supply & Fulfillment", true],
-    ["EID-1084", "Marcus Reed", "marcus.reed@example.com", "Inventory Associate", "employee", "Supply & Fulfillment", true]
+  const empData: Array<[string, string, string, string, "admin" | "employee", string]> = [
+    ["EID-1000", "Elena Park", "elena.park@example.com", "Training Program Admin", "admin", "NAB - SAS"],
+    ["EID-1002", "Carlos Vega", "carlos.vega@example.com", "Compliance Program Admin", "admin", "NAB - SAS"],
+    ["EID-1001", "Maya Lin", "maya.lin@example.com", "FinCrime Team Lead", "employee", "FinCrime"],
+    ["EID-1042", "Jordan Brooks", "jordan.brooks@example.com", "Business Analyst", "employee", "FinCrime"],
+    ["EID-1018", "Priya Nair", "priya.nair@example.com", "Senior Developer", "employee", "NAB - Hex"],
+    ["EID-1055", "Hannah Okafor", "hannah.okafor@example.com", "Data Engineer", "employee", "Gen AI"],
+    ["EID-1061", "Devon Kim", "devon.kim@example.com", "Gen AI Lead", "employee", "Gen AI"],
+    ["EID-1073", "Sofia Alvarez", "sofia.alvarez@example.com", "QA Lead", "employee", "Testing"],
+    ["EID-1084", "Marcus Reed", "marcus.reed@example.com", "Splunk Engineer", "employee", "Splunk"]
   ];
   const empIds: Record<string, number> = {};
-  for (const [eid, name, email, title, role, teamName, active] of empData) {
+  for (const [eid, name, email, title, role, teamName] of empData) {
     const r = await query<{ id: number }>(
       `INSERT INTO employees (eid, name, email, job_title, role, team_id, active)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [eid, name, email, title, role, teamIds[teamName], active]
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE) RETURNING id`,
+      [eid, name, email, title, role, teamIds[teamName]]
     );
     empIds[eid] = r.rows[0].id;
   }
 
   const trData: Array<[string, string, string, string, string, boolean, string, string, string]> = [
-    ["FY27", "Code of Business Conduct & Ethics", "EC-101", "Ethics and Compliance", "High", true, "2026-12-28", "https://learning.example.com/courses/ec-101", "Annual ethics standards, conflict of interest, and speak-up reporting."],
-    ["FY27", "Data Privacy & Information Security Awareness", "EC-104", "Information Security", "High", true, "2027-01-10", "https://learning.example.com/courses/ec-104", "Protecting customer PII, payment data, and phishing defense."],
-    ["FY27", "Workday Timekeeping, Leave & Meal Break Policy", "WD-201", "Workday", "Medium", true, "2027-01-05", "https://workday.example.com/learning/wd-201", "Accurate shift logging, overtime approvals, and PTO requests."],
-    ["FY27", "Workplace Safety & Incident Reporting", "WD-205", "Workday", "High", true, "2026-12-29", "https://workday.example.com/learning/wd-205", "Emergency exits, hazard reporting, and store safety drills."],
-    ["FY27", "Generative AI Foundations (Level 1)", "POS-301", "Gen AI Level1", "High", true, "2027-01-08", "https://learning.example.com/courses/genai-l1", "Responsible AI usage, prompt hygiene, and enterprise policy."],
-    ["FY27", "Banking Controls & Regulatory Operations", "POS-304", "BANKING Focused", "Medium", false, "2027-01-18", "https://learning.example.com/courses/banking-ops", "Reconciliation controls, escalation paths, and dual-control checks."],
-    ["FY26", "Code of Business Conduct & Ethics", "EC-101", "Ethics and Compliance", "High", true, "2026-06-30", "https://learning.example.com/courses/fy26-ec-101", "FY26 annual ethics compliance."],
-    ["FY26", "Workplace Safety & Incident Reporting", "WD-205", "Core Capability", "High", true, "2026-07-15", "https://workday.example.com/learning/fy26-wd-205", "FY26 annual core capability compliance."]
+    ["FY27", "Code of Business Conduct & Ethics", "EC-101", "Ethics and Compliance", "High", true, "2027-01-31", "https://learning.example.com/courses/ec-101", "Annual ethics standards, conflicts of interest, and speak-up reporting."],
+    ["FY27", "Data Privacy & Information Security Awareness", "IS-104", "Information Security", "High", true, "2027-02-15", "https://learning.example.com/courses/is-104", "Protecting customer data, access hygiene, and phishing defense."],
+    ["FY27", "Workday Timesheets & Leave Management", "WD-201", "Workday", "Medium", true, "2027-02-28", "https://workday.example.com/learning/wd-201", "Accurate time entry, leave requests, and approval workflows."],
+    ["FY27", "Generative AI Foundations", "GA-301", "Gen AI Level1", "High", true, "2027-03-15", "https://learning.example.com/courses/genai-l1", "Responsible AI usage, prompt hygiene, and enterprise policy."],
+    ["FY27", "Applied Generative AI for Engineers", "GA-302", "Gen AI Level2", "Medium", false, "2027-04-30", "https://learning.example.com/courses/genai-l2", "Building with LLM APIs, evaluation, and guardrails."],
+    ["FY27", "Banking Controls & Regulatory Operations", "BK-401", "BANKING Focused", "Medium", false, "2027-03-31", "https://learning.example.com/courses/banking-ops", "Reconciliation controls, escalation paths, and dual-control checks."],
+    ["FY27", "Agile Delivery Core Capability", "CC-501", "Core Capability", "Low", false, "2027-05-31", "https://learning.example.com/courses/agile-core", "Scrum roles, ceremonies, and delivery metrics."],
+    ["FY26", "Code of Business Conduct & Ethics", "EC-101", "Ethics and Compliance", "High", true, "2026-06-30", "https://learning.example.com/courses/fy26-ec-101", "FY26 annual ethics compliance."]
   ];
   const trIds: Record<string, number> = {};
   for (const [fy, name, code, cat, prio, mand, due, link, desc] of trData) {
@@ -123,32 +126,25 @@ export async function seedIfEmpty(): Promise<void> {
   }
 
   const assignmentsData: Array<[string, string, string, string | null, string]> = [
-    ["EID-1042", "FY27:EC-101", "In Progress", null, "Module 3 of 4 complete; upload certificate once finished."],
-    ["EID-1042", "FY27:EC-104", "Not Started", null, "Scheduled for next morning shift."],
-    ["EID-1042", "FY27:WD-201", "In Progress", null, "Reviewing meal break attestation."],
-    ["EID-1042", "FY27:WD-205", "Completed", "2026-12-22", "Passed safety quiz 100%."],
-    ["EID-1042", "FY27:POS-301", "Not Started", null, "Hands-on register session booked."],
-    ["EID-1042", "FY27:POS-304", "Not Applicable", null, "Associates do not perform safe drops."],
-    ["EID-1001", "FY27:EC-101", "Completed", "2026-12-18", "Completed ahead of holiday rush."],
-    ["EID-1001", "FY27:WD-205", "Completed", "2026-12-20", ""],
-    ["EID-1001", "FY27:POS-304", "In Progress", null, "Completing dual-control checklist."],
+    ["EID-1042", "FY27:EC-101", "Completed", "2026-12-22", "Completed ahead of due date."],
+    ["EID-1042", "FY27:IS-104", "In Progress", null, "Module 3 of 4 complete."],
+    ["EID-1042", "FY27:WD-201", "Not Started", null, ""],
+    ["EID-1042", "FY27:GA-301", "Not Started", null, ""],
+    ["EID-1042", "FY27:BK-401", "Not Applicable", null, "Role does not handle banking operations."],
+    ["EID-1001", "FY27:EC-101", "Completed", "2026-12-18", ""],
+    ["EID-1001", "FY27:BK-401", "In Progress", null, "Completing dual-control checklist."],
     ["EID-1018", "FY27:EC-101", "Completed", "2026-12-19", ""],
-    ["EID-1018", "FY27:EC-104", "In Progress", null, "Evidence flagged for date mismatch."],
-    ["EID-1018", "FY27:POS-301", "Completed", "2026-12-24", ""],
-    ["EID-1055", "FY27:EC-101", "Completed", "2026-12-21", ""],
-    ["EID-1055", "FY27:WD-201", "In Progress", null, ""],
-    ["EID-1061", "FY27:WD-205", "Not Started", null, "Past due — reminder sent."],
-    ["EID-1061", "FY27:EC-104", "Completed", "2026-12-26", ""],
+    ["EID-1018", "FY27:IS-104", "In Progress", null, "Evidence flagged for date mismatch."],
+    ["EID-1055", "FY27:GA-301", "Completed", "2026-12-21", ""],
+    ["EID-1055", "FY27:GA-302", "In Progress", null, ""],
+    ["EID-1061", "FY27:GA-301", "Completed", "2026-12-16", ""],
+    ["EID-1061", "FY27:EC-101", "Not Started", null, "Reminder sent."],
+    ["EID-1073", "FY27:CC-501", "In Progress", null, ""],
     ["EID-1073", "FY27:EC-101", "Completed", "2026-12-17", ""],
-    ["EID-1073", "FY27:POS-301", "Not Applicable", null, "Backroom fulfillment role."],
-    ["EID-1084", "FY27:WD-205", "In Progress", null, "Low-resolution screenshot flagged by Python verifier."],
-    ["EID-1084", "FY27:WD-201", "Not Started", null, ""],
+    ["EID-1084", "FY27:IS-104", "Not Started", null, ""],
     ["EID-1002", "FY27:EC-101", "Completed", "2026-12-14", ""],
-    ["EID-1002", "FY27:EC-104", "Completed", "2026-12-15", ""],
     ["EID-1042", "FY26:EC-101", "Completed", "2026-06-14", "FY26 annual cycle."],
-    ["EID-1001", "FY26:EC-101", "Completed", "2026-06-11", "FY26 annual cycle."],
-    ["EID-1055", "FY26:WD-205", "Completed", "2026-07-02", "FY26 annual cycle."],
-    ["EID-1073", "FY26:WD-205", "Completed", "2026-07-09", "FY26 annual cycle."]
+    ["EID-1001", "FY26:EC-101", "Completed", "2026-06-11", "FY26 annual cycle."]
   ];
 
   const asgIds: Record<string, number> = {};
@@ -162,9 +158,8 @@ export async function seedIfEmpty(): Promise<void> {
   }
 
   const sampleCerts: Array<[string, string, string, string, boolean, boolean, string, string, string]> = [
-    ["EID-1042:FY27:WD-205", "jordan-safety-fy27.pdf", "2026-12-22", "Verified", true, true, "Verified by Python checker: matched Workplace Safety & Incident Reporting and date (2026-12-22).", "Jordan Brooks", "Certificate of Completion - Workplace Safety & Incident Reporting - Completed 2026-12-22"],
-    ["EID-1001:FY27:EC-101", "maya-ethics-fy27.pdf", "2026-12-18", "Verified", true, true, "Verified by Python checker: matched Code of Business Conduct & Ethics and date (2026-12-18).", "Maya Lin", "Certificate of Completion - Code of Business Conduct & Ethics - Completed 2026-12-18"],
-    ["EID-1018:FY27:EC-104", "priya-privacy-mismatch.pdf", "2026-12-29", "Needs Review", true, false, "Date mismatch: document contains 2026-12-17, but user picked 2026-12-29.", "Priya Nair", "Certificate - Data Privacy & Information Security Awareness - Issued 2026-12-17"]
+    ["EID-1042:FY27:EC-101", "jordan-ethics-fy27.pdf", "2026-12-22", "Verified", true, true, "Verified by Python checker: matched Code of Business Conduct & Ethics and date (2026-12-22).", "Jordan Brooks", "Certificate of Completion - Code of Business Conduct & Ethics - Completed 2026-12-22"],
+    ["EID-1018:FY27:IS-104", "priya-privacy-mismatch.pdf", "2026-12-29", "Needs Review", true, false, "Date mismatch: document contains 2026-12-17, but user picked 2026-12-29.", "Priya Nair", "Certificate - Data Privacy & Information Security Awareness - Issued 2026-12-17"]
   ];
 
   for (const [key, fileName, subDate, vStatus, tMatch, dMatch, reason, uploader, pdfText] of sampleCerts) {
@@ -181,9 +176,9 @@ export async function seedIfEmpty(): Promise<void> {
 
   await query(
     `INSERT INTO audit_logs (actor, action, entity_type, entity_id, before_data, after_data, summary) VALUES
-     ('system:python-verifier', 'AUTO_COMPLETED', 'assignment', $1, '{"status":"In Progress"}'::jsonb, '{"status":"Completed","completion_date":"2026-12-22"}'::jsonb, 'Verified jordan-safety-fy27.pdf: matched training name and completion date (2026-12-22).'),
+     ('system:python-verifier', 'AUTO_COMPLETED', 'assignment', $1, '{"status":"In Progress"}'::jsonb, '{"status":"Completed","completion_date":"2026-12-22"}'::jsonb, 'Verified jordan-ethics-fy27.pdf: matched training name and completion date (2026-12-22).'),
      ('system:python-verifier', 'FLAGGED_REVIEW', 'assignment', $2, '{"status":"In Progress"}'::jsonb, '{"status":"In Progress","verification_status":"Needs Review"}'::jsonb, 'Date mismatch on priya-privacy-mismatch.pdf (2026-12-17 vs 2026-12-29); flagged for manual Admin review.')`,
-    [String(asgIds["EID-1042:FY27:WD-205"]), String(asgIds["EID-1018:FY27:EC-104"])]
+    [String(asgIds["EID-1042:FY27:EC-101"]), String(asgIds["EID-1018:FY27:IS-104"])]
   );
 
   console.log("[SEED] Synthetic dataset ready.");

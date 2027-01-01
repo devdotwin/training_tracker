@@ -42,12 +42,20 @@ export async function initDb(): Promise<void> {
   } else {
     mode = "pglite";
     const dataDir = process.env.PGLITE_DIR || path.join(projectRoot, "data", "pgdata");
-    fs.mkdirSync(dataDir, { recursive: true });
-    pglite = new PGlite(dataDir);
-    await pglite.waitReady;
-    await applySql(fs.readFileSync(schemaPath, "utf8"));
-    await runMigrations();
-    console.log(`[DB] Embedded PostgreSQL (PGlite) ready at ${dataDir}`);
+    if (dataDir === ":memory:") {
+      pglite = new PGlite();
+      await pglite.waitReady;
+      await applySql(fs.readFileSync(schemaPath, "utf8"));
+      await runMigrations();
+      console.log("[DB] Embedded PostgreSQL (PGlite) ready in-memory");
+    } else {
+      fs.mkdirSync(dataDir, { recursive: true });
+      pglite = new PGlite(dataDir);
+      await pglite.waitReady;
+      await applySql(fs.readFileSync(schemaPath, "utf8"));
+      await runMigrations();
+      console.log(`[DB] Embedded PostgreSQL (PGlite) ready at ${dataDir}`);
+    }
   }
 }
 

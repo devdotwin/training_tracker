@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS teams (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_teams_name_lower
+  ON teams (LOWER(name));
+
 CREATE TABLE IF NOT EXISTS employees (
   id SERIAL PRIMARY KEY,
   eid TEXT NOT NULL UNIQUE,
@@ -25,12 +28,28 @@ CREATE TABLE IF NOT EXISTS employees (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_eid_lower
+  ON employees (LOWER(eid));
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_email_lower
+  ON employees (LOWER(email));
+
 CREATE TABLE IF NOT EXISTS trainings (
   id SERIAL PRIMARY KEY,
   fiscal_year TEXT NOT NULL,
   name TEXT NOT NULL,
   code TEXT NOT NULL DEFAULT '',
-  category TEXT NOT NULL,
+  category TEXT NOT NULL
+    CHECK (category IN (
+      'Ethics and Compliance',
+      'Gen AI Level1',
+      'Gen AI Level2',
+      'Gen AI',
+      'Information Security',
+      'Core Capability',
+      'Workday',
+      'BANKING Focused'
+    )),
   priority TEXT NOT NULL DEFAULT 'Medium'
     CHECK (priority IN ('Low', 'Medium', 'High')),
   mandatory BOOLEAN NOT NULL DEFAULT TRUE,

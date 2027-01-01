@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/validation.test.ts",
     "start": "tsx src/server.ts",
     "dev": "tsx watch src/server.ts"
   },

@@ -20,6 +20,40 @@ export function setDevEid(eid: string): void {
   localStorage.setItem("tl_dev_eid", eid);
 }
 
+export interface FieldError {
+  field: string;
+  message: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  field?: string;
+  errors: FieldError[];
+
+  constructor(message: string, status: number, field?: string, errors: FieldError[] = []) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.field = field;
+    this.errors = errors;
+  }
+}
+
+export function extractFieldErrors(err: unknown): Record<string, string> {
+  if (!(err instanceof ApiError)) return {};
+  const map: Record<string, string> = {};
+  if (err.errors && err.errors.length) {
+    for (const item of err.errors) {
+      if (item.field && item.field !== "general" && !map[item.field]) {
+        map[item.field] = item.message;
+      }
+    }
+  } else if (err.field && err.field !== "general") {
+    map[err.field] = err.message;
+  }
+  return map;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...((options.headers as Record<string, string>) || {}),
@@ -29,9 +63,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers["Content-Type"] = "application/json";
   }
   const res = await fetch(path, { ...options, headers });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+    field?: string;
+    errors?: FieldError[];
+  };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.field,
+      Array.isArray(data.errors) ? data.errors : []
+    );
   }
   return data;
 }

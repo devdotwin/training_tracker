@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api } from "../api.ts";
+import { api, extractFieldErrors } from "../api.ts";
 import type { AssignmentRow, AssignmentStatus, User } from "../types.ts";
-import { STATUSES } from "./helpers.ts";
+import { STATUSES, isValidIsoDate, validateEvidenceFileClient } from "./helpers.ts";
 
 interface Props {
   assignment: AssignmentRow;
@@ -25,6 +25,10 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
   const [uploading, setUploading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [evMsg, setEvMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [statusTouched, setStatusTouched] = useState<Record<string, boolean>>({});
+  const [statusServerErrs, setStatusServerErrs] = useState<Record<string, string>>({});
+  const [evTouched, setEvTouched] = useState<Record<string, boolean>>({});
+  const [evServerErrs, setEvServerErrs] = useState<Record<string, string>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -37,25 +41,54 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
 
   const effectiveCompDate = status === "Completed" ? completionDate.trim() : "";
   const baselineCompDate = savedBaseline.status === "Completed" ? savedBaseline.completion_date.trim() : "";
-  const isStatusValid = status !== "Completed" || effectiveCompDate.length > 0;
+
+  const statusClientErrs: Record<string, string> = {};
+  if (!STATUSES.includes(status)) {
+    statusClientErrs.status = "Select a valid training status.";
+  }
+  if (status === "Completed") {
+    if (!effectiveCompDate) {
+      statusClientErrs.completion_date = "Completion date is required when status is Completed.";
+    } else if (!isValidIsoDate(effectiveCompDate)) {
+      statusClientErrs.completion_date = "Completion date must be a valid YYYY-MM-DD date.";
+    }
+  }
+  const statusFieldErr = (key: string): string =>
+    statusServerErrs[key] || ((statusTouched[key] || (key === "completion_date" && status === "Completed")) ? statusClientErrs[key] || "" : "");
+
+  const isStatusValid = Object.keys(statusClientErrs).length === 0;
   const isStatusDirty =
     status !== savedBaseline.status ||
     effectiveCompDate !== baselineCompDate ||
     remarks.trim() !== savedBaseline.remarks.trim();
 
-  const isEvidenceValid = file !== null && evidenceDate.trim().length > 0;
+  const evClientErrs: Record<string, string> = {};
+  const clientFileErr = validateEvidenceFileClient(file);
+  if (!file) {
+    evClientErrs.file = "Attach a PNG, JPG, or PDF file (max 5 MB).";
+  } else if (clientFileErr) {
+    evClientErrs.file = clientFileErr;
+  }
+  const trimmedEvDate = evidenceDate.trim();
+  if (!trimmedEvDate) {
+    evClientErrs.completion_date = "Completion date is required for automated verification.";
+  } else if (!isValidIsoDate(trimmedEvDate)) {
+    evClientErrs.completion_date = "Completion date must be a valid YYYY-MM-DD date.";
+  }
+  const evFieldErr = (key: string): string =>
+    evServerErrs[key] || ((evTouched[key] || (key === "file" && Boolean(clientFileErr))) ? evClientErrs[key] || "" : "");
+
+  const isEvidenceValid = Object.keys(evClientErrs).length === 0;
 
   async function handleSaveStatus(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    setStatusTouched({ status: true, completion_date: true });
     if (!isStatusValid || !isStatusDirty || saving) return;
     setStatusMsg(null);
-    if (status === "Completed" && !completionDate) {
-      setStatusMsg({ type: "err", text: "Completion date is required when status is Completed." });
-      return;
-    }
+    setStatusServerErrs({});
     setSaving(true);
     try {
-      const nextComp = status === "Completed" ? completionDate : null;
+      const nextComp = status === "Completed" ? completionDate.trim() : null;
       const nextRemarks = remarks.trim();
       await api.updateAssignment(assignment.id, {
         status,
@@ -64,9 +97,11 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
       });
       setRemarks(nextRemarks);
       setSavedBaseline({ status, completion_date: nextComp || "", remarks: nextRemarks });
+      setStatusTouched({});
       setStatusMsg({ type: "ok", text: "Status and remarks saved (recorded in Audit Log)." });
       onSaved();
     } catch (err) {
+      setStatusServerErrs(extractFieldErrors(err));
       setStatusMsg({ type: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setSaving(false);
@@ -75,31 +110,28 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
 
   async function handleUploadEvidence(e: React.FormEvent): Promise<void> {
     e.preventDefault();
-    if (!isEvidenceValid || uploading) return;
+    setEvTouched({ file: true, completion_date: true });
+    if (!isEvidenceValid || uploading || !file) return;
     setEvMsg(null);
-    if (!file) {
-      setEvMsg({ type: "err", text: "Select a PNG, JPG, or PDF file (up to 5 MB)." });
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setEvMsg({ type: "err", text: "File exceeds the 5 MB limit." });
-      return;
-    }
+    setEvServerErrs({});
     setUploading(true);
     try {
-      const res = await api.uploadEvidence(assignment.id, file, evidenceDate);
+      const cleanDate = evidenceDate.trim();
+      const res = await api.uploadEvidence(assignment.id, file, cleanDate);
       setFile(null);
+      setEvTouched({});
       if (fileInputRef.current) fileInputRef.current.value = "";
       if (res.autoCompleted) {
         setStatus("Completed");
-        setCompletionDate(evidenceDate);
-        setSavedBaseline((prev) => ({ ...prev, status: "Completed", completion_date: evidenceDate }));
+        setCompletionDate(cleanDate);
+        setSavedBaseline((prev) => ({ ...prev, status: "Completed", completion_date: cleanDate }));
         setEvMsg({ type: "ok", text: `${res.verification.reason} Status auto-updated to Completed.` });
       } else {
         setEvMsg({ type: "err", text: `${res.verification.reason} Flagged for manual Admin review.` });
       }
       onSaved();
     } catch (err) {
+      setEvServerErrs(extractFieldErrors(err));
       setEvMsg({ type: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setUploading(false);
@@ -125,7 +157,7 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSaveStatus(e)}>
+        <form noValidate onSubmit={(e) => void handleSaveStatus(e)}>
           {statusMsg && (
             <div className={`alert ${statusMsg.type === "ok" ? "alert-ok" : "alert-err"}`} role={statusMsg.type === "err" ? "alert" : "status"}>
               {statusMsg.text}
@@ -133,14 +165,39 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
           )}
           <div className="form-grid-2">
             <div className="field">
-              <label className="lbl" htmlFor="mStatus">Status</label>
-              <select id="mStatus" className="select input-full" value={status} onChange={(e) => setStatus(e.target.value as AssignmentStatus)}>
+              <label className="lbl" htmlFor="mStatus">Status *</label>
+              <select
+                id="mStatus"
+                className={`select input-full ${statusFieldErr("status") ? "is-invalid" : ""}`}
+                value={status}
+                onChange={(e) => {
+                  setStatus(e.target.value as AssignmentStatus);
+                  if (statusServerErrs.status) setStatusServerErrs((p) => ({ ...p, status: "" }));
+                }}
+                onBlur={() => setStatusTouched((p) => ({ ...p, status: true }))}
+                aria-invalid={Boolean(statusFieldErr("status"))}
+              >
                 {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
+              {statusFieldErr("status") && <div className="field-err" role="alert">{statusFieldErr("status")}</div>}
             </div>
             <div className="field">
               <label className="lbl" htmlFor="mCompDate">Completion Date {status === "Completed" ? "*" : ""}</label>
-              <input id="mCompDate" type="date" className="input input-full" value={completionDate} onChange={(e) => setCompletionDate(e.target.value)} disabled={status !== "Completed"} required={status === "Completed"} />
+              <input
+                id="mCompDate"
+                type="date"
+                className={`input input-full ${statusFieldErr("completion_date") ? "is-invalid" : ""}`}
+                value={completionDate}
+                onChange={(e) => {
+                  setCompletionDate(e.target.value);
+                  if (statusServerErrs.completion_date) setStatusServerErrs((p) => ({ ...p, completion_date: "" }));
+                }}
+                onBlur={() => setStatusTouched((p) => ({ ...p, completion_date: true }))}
+                aria-invalid={Boolean(statusFieldErr("completion_date"))}
+                disabled={status !== "Completed"}
+                required={status === "Completed"}
+              />
+              {statusFieldErr("completion_date") && <div className="field-err" role="alert">{statusFieldErr("completion_date")}</div>}
             </div>
           </div>
           <div className="field">
@@ -156,7 +213,7 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
 
         <hr className="modal-divider" />
 
-        <form onSubmit={(e) => void handleUploadEvidence(e)}>
+        <form noValidate onSubmit={(e) => void handleUploadEvidence(e)}>
           <h3 style={{ fontSize: 15, marginBottom: 6 }}>Evidence Upload &amp; Automated Verification</h3>
           <div className="panel-sub" style={{ marginBottom: 10 }}>
             Upload PNG, JPG, or PDF (max 5 MB). Automated OCR/PDF verification checks the training name &amp; completion date, auto-completing on pass or flagging mismatches for Admin review.
@@ -182,12 +239,39 @@ export default function AssignmentModal({ assignment, onClose, onSaved }: Props)
 
           <div className="form-grid-2">
             <div className="field">
-              <label className="lbl" htmlFor="mEvFile">Certificate / Screenshot</label>
-              <input ref={fileInputRef} id="mEvFile" type="file" className="input input-full" accept=".png,.jpg,.jpeg,.pdf" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+              <label className="lbl" htmlFor="mEvFile">Certificate / Screenshot *</label>
+              <input
+                ref={fileInputRef}
+                id="mEvFile"
+                type="file"
+                className={`input input-full ${evFieldErr("file") ? "is-invalid" : ""}`}
+                accept=".png,.jpg,.jpeg,.pdf"
+                aria-invalid={Boolean(evFieldErr("file"))}
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] || null;
+                  setFile(picked);
+                  setEvTouched((p) => ({ ...p, file: true }));
+                  if (evServerErrs.file) setEvServerErrs((p) => ({ ...p, file: "" }));
+                }}
+              />
+              {evFieldErr("file") && <div className="field-err" role="alert">{evFieldErr("file")}</div>}
             </div>
             <div className="field">
               <label className="lbl" htmlFor="mEvDate">Completion Date *</label>
-              <input id="mEvDate" type="date" className="input input-full" value={evidenceDate} onChange={(e) => setEvidenceDate(e.target.value)} required />
+              <input
+                id="mEvDate"
+                type="date"
+                className={`input input-full ${evFieldErr("completion_date") ? "is-invalid" : ""}`}
+                value={evidenceDate}
+                onChange={(e) => {
+                  setEvidenceDate(e.target.value);
+                  if (evServerErrs.completion_date) setEvServerErrs((p) => ({ ...p, completion_date: "" }));
+                }}
+                onBlur={() => setEvTouched((p) => ({ ...p, completion_date: true }))}
+                aria-invalid={Boolean(evFieldErr("completion_date"))}
+                required
+              />
+              {evFieldErr("completion_date") && <div className="field-err" role="alert">{evFieldErr("completion_date")}</div>}
             </div>
           </div>
 

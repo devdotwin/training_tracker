@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api } from "../api.ts";
+import { api, extractFieldErrors } from "../api.ts";
 import type { Team, User } from "../types.ts";
 
 interface TeamForm {
@@ -22,6 +22,8 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
   const [form, setForm] = useState<TeamForm>(EMPTY);
   const [baseline, setBaseline] = useState<TeamForm>(EMPTY);
   const [creating, setCreating] = useState(false);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const canEdit = user.role === "admin";
@@ -66,6 +68,8 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
 
   function startCreate(): void {
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     setCreating(true);
     setForm(EMPTY);
     setBaseline(EMPTY);
@@ -75,6 +79,8 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
   function selectTeam(t: Team): void {
     const next = { ...t };
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     setCreating(false);
     setForm(next);
     setBaseline(next);
@@ -82,6 +88,8 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
 
   function handleCancel(): void {
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     if (creating) {
       const fallback = teams.find((t) => !t.archived) || teams[0];
       if (fallback) {
@@ -98,7 +106,15 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
     setForm(baseline);
   }
 
-  const isFormValid = form.name.trim().length > 0;
+  const trimmedTeamName = form.name.trim();
+  const clientNameErr = !trimmedTeamName
+    ? "Team name is required."
+    : teams.some((t) => t.id !== form.id && t.name.trim().toLowerCase() === trimmedTeamName.toLowerCase())
+      ? "A team with that name already exists."
+      : "";
+  const nameErr = serverErrors.name || (touched.name ? clientNameErr : "");
+
+  const isFormValid = !clientNameErr;
   const isDirty =
     form.name.trim() !== baseline.name.trim() ||
     (form.manager_lead || "").trim() !== (baseline.manager_lead || "").trim() ||
@@ -106,21 +122,30 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
 
   async function handleSave(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    setTouched({ name: true });
     if (!isFormValid || !isDirty || saving) return;
     setMsg(null);
+    setServerErrors({});
     setSaving(true);
     try {
-      const { id, ...payload } = form;
-      if (id && !creating) {
-        const r = await api.updateTeam(id, payload);
+      const payload = {
+        name: form.name.trim(),
+        manager_lead: (form.manager_lead || "").trim(),
+        description: (form.description || "").trim()
+      };
+      if (form.id && !creating) {
+        const r = await api.updateTeam(form.id, payload);
+        setTouched({});
         setMsg({ type: "ok", text: "Team updated." });
         await load(r.team.id);
       } else {
         const r = await api.createTeam(payload);
+        setTouched({});
         setMsg({ type: "ok", text: "Team created." });
         await load(r.team.id);
       }
     } catch (err) {
+      setServerErrors(extractFieldErrors(err));
       setMsg({ type: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setSaving(false);
@@ -295,7 +320,7 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
             </div>
           )}
 
-          <form className="form-pad" onSubmit={(e) => void handleSave(e)}>
+          <form className="form-pad" noValidate onSubmit={(e) => void handleSave(e)}>
             {msg && (
               <div className={`alert ${msg.type === "ok" ? "alert-ok" : "alert-err"}`} role={msg.type === "err" ? "alert" : "status"}>
                 {msg.text}
@@ -306,7 +331,22 @@ export default function ManageTeamsView({ user }: { user: User }): React.ReactEl
               <div className="form-section-title">Team Profile</div>
               <div className="field">
                 <label className="lbl" htmlFor="tmName">Team *</label>
-                <input ref={nameInputRef} id="tmName" className="input input-full" placeholder="e.g., Retail Ops — North" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} disabled={!canEdit} required />
+                <input
+                  ref={nameInputRef}
+                  id="tmName"
+                  className={`input input-full ${nameErr ? "is-invalid" : ""}`}
+                  placeholder="e.g., Retail Ops — North"
+                  value={form.name}
+                  onChange={(e) => {
+                    setForm({ ...form, name: e.target.value });
+                    if (serverErrors.name) setServerErrors((prev) => ({ ...prev, name: "" }));
+                  }}
+                  onBlur={() => setTouched((prev) => ({ ...prev, name: true }))}
+                  aria-invalid={Boolean(nameErr)}
+                  disabled={!canEdit}
+                  required
+                />
+                {nameErr && <div className="field-err" role="alert">{nameErr}</div>}
               </div>
               <div className="field">
                 <label className="lbl" htmlFor="tmLead">Manager / Lead</label>

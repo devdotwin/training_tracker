@@ -647,6 +647,10 @@ button.badge:disabled { opacity: 0.6; cursor: not-allowed; }
 .form-pad { padding: 16px 18px; }
 .field { margin-bottom: 12px; }
 .field label.lbl, .lbl { display: block; font-size: 11.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.04em; }
+.field-err { margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--danger); line-height: 1.35; }
+.input.is-invalid, .select.is-invalid, .textarea.is-invalid { border-color: var(--danger); background: var(--danger-bg); }
+.input.is-invalid:focus, .select.is-invalid:focus, .textarea.is-invalid:focus { border-color: var(--danger); box-shadow: 0 0 0 3px rgba(180, 35, 24, 0.14); }
+.cell-input.is-invalid, .cell-select.is-invalid { border-color: var(--danger); background: var(--danger-bg); }
 .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .alert { font-size: 12.5px; padding: 9px 12px; border-radius: var(--radius); margin-bottom: 12px; }
 .alert-err { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-bd); }
