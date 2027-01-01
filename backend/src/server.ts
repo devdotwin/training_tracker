@@ -16,6 +16,23 @@ import {
   createSignedViewToken,
   verifySignedViewToken
 } from "./storage.js";
+import {
+  ASSIGNMENT_STATUSES,
+  FISCAL_YEARS,
+  MAX_EVIDENCE_BYTES,
+  PRIORITIES,
+  ROLES,
+  TRAINING_CATEGORIES,
+  isValidEmail,
+  isValidHttpUrl,
+  isValidIsoDate,
+  parsePositiveInt,
+  parseResourceActive,
+  sendValidationError,
+  trimStr,
+  validateEvidenceFile,
+  type FieldError
+} from "./validation.js";
 import type { AuthenticatedUser, VerificationResult } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -29,13 +46,11 @@ app.use(express.json({ limit: "2mb" }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }
+  limits: { fileSize: MAX_EVIDENCE_BYTES }
 });
 
-const ALLOWED_MIME = new Set(["image/png", "image/jpeg", "application/pdf"]);
-
 function qs(val: unknown, fallback = ""): string {
-  return typeof val === "string" ? val : fallback;
+  return typeof val === "string" ? val.trim() : fallback;
 }
 
 function pgErrorCode(err: unknown): string | undefined {
@@ -171,10 +186,16 @@ app.get("/api/dashboard", requireAdmin, async (req: Request, res: Response, next
     const completionPct = applicable > 0 ? Math.round((byStatus["Completed"] / applicable) * 100) : 0;
 
     const flaggedRes = await query<{ cnt: number }>(
-      `SELECT COUNT(DISTINCT a.id)::int AS cnt
+      `SELECT COUNT(*)::int AS cnt
        FROM assignments a
        JOIN trainings tr ON tr.id = a.training_id
-       JOIN evidence_files ev ON ev.assignment_id = a.id
+       JOIN LATERAL (
+         SELECT ef.verification_status
+         FROM evidence_files ef
+         WHERE ef.assignment_id = a.id
+         ORDER BY ef.uploaded_at DESC, ef.id DESC
+         LIMIT 1
+       ) ev ON TRUE
        ${fyWhere ? `${fyWhere} AND` : "WHERE"} ev.verification_status = 'Needs Review'`,
       fyParams
     );
@@ -255,7 +276,12 @@ app.get("/api/assignments", async (req: Request, res: Response, next: NextFuncti
       params.push(user.id);
       where.push(`a.employee_id = $${params.length}`);
     } else if (teamId && teamId !== "all") {
-      params.push(Number(teamId));
+      const parsedTeamId = parsePositiveInt(teamId);
+      if (!parsedTeamId) {
+        sendValidationError(res, 400, { field: "teamId", message: "teamId must be a valid positive integer." });
+        return;
+      }
+      params.push(parsedTeamId);
       where.push(`e.team_id = $${params.length}`);
     }
 
@@ -264,7 +290,12 @@ app.get("/api/assignments", async (req: Request, res: Response, next: NextFuncti
       where.push(`tr.fiscal_year = $${params.length}`);
     }
     if (trainingId && trainingId !== "all") {
-      params.push(Number(trainingId));
+      const parsedTrainingId = parsePositiveInt(trainingId);
+      if (!parsedTrainingId) {
+        sendValidationError(res, 400, { field: "trainingId", message: "trainingId must be a valid positive integer." });
+        return;
+      }
+      params.push(parsedTrainingId);
       where.push(`a.training_id = $${params.length}`);
     }
     if (category && category !== "all") {
@@ -332,7 +363,7 @@ app.get("/api/assignments", async (req: Request, res: Response, next: NextFuncti
        LEFT JOIN LATERAL (
          SELECT * FROM evidence_files ef
          WHERE ef.assignment_id = a.id
-         ORDER BY ef.uploaded_at DESC
+         ORDER BY ef.uploaded_at DESC, ef.id DESC
          LIMIT 1
        ) ev ON TRUE
        ${whereSql}
@@ -360,22 +391,46 @@ app.get("/api/assignments", async (req: Request, res: Response, next: NextFuncti
 app.post("/api/assignments", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const { employee_id, training_id, remarks = "" } = req.body as { employee_id?: number; training_id?: number; remarks?: string };
-    if (!employee_id || !training_id) {
-      res.status(400).json({ error: "employee_id and training_id are required." });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const employeeId = parsePositiveInt(body.employee_id);
+    const trainingId = parsePositiveInt(body.training_id);
+    const remarks = trimStr(body.remarks);
+
+    const errors: FieldError[] = [];
+    if (!employeeId) errors.push({ field: "employee_id", message: "Please select a valid employee." });
+    if (!trainingId) errors.push({ field: "training_id", message: "Please select a valid training." });
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
+
+    const [empCheck, trCheck] = await Promise.all([
+      query<{ id: number }>("SELECT id FROM employees WHERE id = $1", [employeeId]),
+      query<{ id: number }>("SELECT id FROM trainings WHERE id = $1", [trainingId])
+    ]);
+    if (!empCheck.rows.length) {
+      sendValidationError(res, 400, { field: "employee_id", message: "Selected employee does not exist." });
+      return;
+    }
+    if (!trCheck.rows.length) {
+      sendValidationError(res, 400, { field: "training_id", message: "Selected training does not exist." });
+      return;
+    }
+
     const r = await query(
       `INSERT INTO assignments (employee_id, training_id, status, remarks)
        VALUES ($1,$2,'Not Started',$3)
        RETURNING id, employee_id, training_id, status, remarks`,
-      [employee_id, training_id, remarks]
+      [employeeId, trainingId, remarks]
     );
-    await logAudit(actorLabel(user), "CREATE", "assignment", r.rows[0].id, null, r.rows[0], `Assigned training #${training_id} to employee #${employee_id}.`);
+    await logAudit(actorLabel(user), "CREATE", "assignment", r.rows[0].id, null, r.rows[0], `Assigned training #${trainingId} to employee #${employeeId}.`);
     res.status(201).json({ assignment: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "Duplicate blocked: this employee is already assigned that training." });
+      sendValidationError(res, 409, {
+        field: "training_id",
+        message: "Duplicate blocked: this employee is already assigned that training."
+      });
       return;
     }
     next(err);
@@ -386,10 +441,19 @@ app.post("/api/assignments", requireAdmin, async (req: Request, res: Response, n
 app.patch("/api/assignments/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const id = Number(req.params.id);
-    const cur = await query("SELECT * FROM assignments WHERE id = $1", [id]);
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid assignment ID." });
+      return;
+    }
+    const cur = await query(
+      `SELECT id, employee_id, training_id, status,
+              TO_CHAR(completion_date, 'YYYY-MM-DD') AS completion_date, remarks
+       FROM assignments WHERE id = $1`,
+      [id]
+    );
     if (!cur.rows.length) {
-      res.status(404).json({ error: "Assignment not found." });
+      sendValidationError(res, 404, { field: "id", message: "Assignment not found." });
       return;
     }
     const before = cur.rows[0];
@@ -399,12 +463,41 @@ app.patch("/api/assignments/:id", async (req: Request, res: Response, next: Next
       return;
     }
 
-    const status = (req.body.status as string | undefined) ?? before.status;
-    const completionDate = status === "Completed" ? (req.body.completion_date || null) : null;
-    const remarks = req.body.remarks !== undefined ? String(req.body.remarks) : before.remarks;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const status = body.status !== undefined ? trimStr(body.status) : String(before.status);
+    const rawCompDate =
+      body.completion_date !== undefined
+        ? trimStr(body.completion_date)
+        : (before.completion_date ? String(before.completion_date) : "");
+    const remarks = body.remarks !== undefined ? trimStr(body.remarks) : String(before.remarks ?? "");
 
-    if (status === "Completed" && !completionDate) {
-      res.status(400).json({ error: "Completion date is required when status is Completed." });
+    const errors: FieldError[] = [];
+    if (!(ASSIGNMENT_STATUSES as readonly string[]).includes(status)) {
+      errors.push({
+        field: "status",
+        message: `Status must be one of: ${ASSIGNMENT_STATUSES.join(", ")}.`
+      });
+    }
+
+    let completionDate: string | null = null;
+    if (status === "Completed") {
+      if (!rawCompDate) {
+        errors.push({
+          field: "completion_date",
+          message: "Completion date is required when status is Completed."
+        });
+      } else if (!isValidIsoDate(rawCompDate)) {
+        errors.push({
+          field: "completion_date",
+          message: "Completion date must be a valid YYYY-MM-DD date."
+        });
+      } else {
+        completionDate = rawCompDate;
+      }
+    }
+
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
 
@@ -435,20 +528,25 @@ app.patch("/api/assignments/:id", async (req: Request, res: Response, next: Next
 app.post("/api/assignments/:id/evidence", upload.single("file"), async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const id = Number(req.params.id);
-    const completionDate = qs(req.body.completion_date);
-    if (!req.file) {
-      res.status(400).json({ error: "Please attach a PNG, JPG, or PDF file (up to 5 MB)." });
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid assignment ID." });
       return;
     }
-    if (!ALLOWED_MIME.has(req.file.mimetype)) {
-      res.status(400).json({ error: "Unsupported file type. Only PNG, JPG, or PDF files are allowed." });
-      return;
-    }
+    const completionDate = qs(req.body?.completion_date);
+    const errors: FieldError[] = [];
+    const fileErr = validateEvidenceFile(req.file);
+    if (fileErr) errors.push(fileErr);
     if (!completionDate) {
-      res.status(400).json({ error: "Completion date is required for automated verification." });
+      errors.push({ field: "completion_date", message: "Completion date is required for automated verification." });
+    } else if (!isValidIsoDate(completionDate)) {
+      errors.push({ field: "completion_date", message: "Completion date must be a valid YYYY-MM-DD date." });
+    }
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
+    const file = req.file!;
 
     const cur = await query(
       `SELECT a.*, tr.name AS training_name
@@ -458,7 +556,7 @@ app.post("/api/assignments/:id/evidence", upload.single("file"), async (req: Req
       [id]
     );
     if (!cur.rows.length) {
-      res.status(404).json({ error: "Assignment not found." });
+      sendValidationError(res, 404, { field: "id", message: "Assignment not found." });
       return;
     }
     const assignment = cur.rows[0];
@@ -468,7 +566,7 @@ app.post("/api/assignments/:id/evidence", upload.single("file"), async (req: Req
       return;
     }
 
-    const saved = await savePrivateFile(req.file.buffer, req.file.originalname);
+    const saved = await savePrivateFile(file.buffer, file.originalname);
 
     let check: VerificationResult;
     try {
@@ -494,9 +592,9 @@ app.post("/api/assignments/:id/evidence", upload.single("file"), async (req: Req
       [
         id,
         saved.storageKey,
-        req.file.originalname,
-        req.file.mimetype,
-        req.file.size,
+        file.originalname,
+        file.mimetype,
+        file.size,
         completionDate,
         vStatus,
         check.reason || "",
@@ -533,7 +631,7 @@ app.post("/api/assignments/:id/evidence", upload.single("file"), async (req: Req
       );
     }
 
-    const signed = createSignedViewToken(Number(evRes.rows[0].id), saved.storageKey, req.file.mimetype, req.file.originalname);
+    const signed = createSignedViewToken(Number(evRes.rows[0].id), saved.storageKey, file.mimetype, file.originalname);
     res.status(201).json({
       evidence: { ...evRes.rows[0], signed_view_url: `/api/evidence/file/${signed.token}`, expires_at: signed.expiresAt },
       verification: check,
@@ -552,7 +650,12 @@ app.get("/api/evidence", requireAdmin, async (req: Request, res: Response, next:
     const where: string[] = [];
     const params: unknown[] = [];
     if (trainingId && trainingId !== "all") {
-      params.push(Number(trainingId));
+      const parsedTrainingId = parsePositiveInt(trainingId);
+      if (!parsedTrainingId) {
+        sendValidationError(res, 400, { field: "trainingId", message: "trainingId must be a valid positive integer." });
+        return;
+      }
+      params.push(parsedTrainingId);
       where.push(`a.training_id = $${params.length}`);
     }
     if (verificationStatus && verificationStatus !== "all") {
@@ -586,6 +689,131 @@ app.get("/api/evidence", requireAdmin, async (req: Request, res: Response, next:
   }
 });
 
+// ADMIN MANUAL REVIEW OF FLAGGED EVIDENCE (Admin only)
+app.patch("/api/evidence/:id/review", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = req.user!;
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid evidence ID." });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const decision = trimStr(body.decision).toLowerCase();
+    const notes = trimStr(body.notes);
+
+    const errors: FieldError[] = [];
+    if (decision !== "approve" && decision !== "reject") {
+      errors.push({ field: "decision", message: "Decision must be 'approve' or 'reject'." });
+    }
+    if (decision === "reject" && !notes) {
+      errors.push({ field: "notes", message: "Review notes are required when rejecting evidence." });
+    }
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
+      return;
+    }
+
+    const cur = await query(
+      `SELECT ev.id, ev.assignment_id, ev.storage_key, ev.original_name, ev.mime_type, ev.size_bytes,
+              TO_CHAR(ev.submitted_completion_date, 'YYYY-MM-DD') AS submitted_completion_date,
+              ev.verification_status, ev.verification_reason, ev.uploaded_by, ev.uploaded_at,
+              a.status AS assignment_status,
+              TO_CHAR(a.completion_date, 'YYYY-MM-DD') AS assignment_completion_date,
+              a.remarks AS assignment_remarks,
+              tr.name AS training_name
+       FROM evidence_files ev
+       JOIN assignments a ON a.id = ev.assignment_id
+       JOIN trainings tr ON tr.id = a.training_id
+       WHERE ev.id = $1`,
+      [id]
+    );
+    if (!cur.rows.length) {
+      sendValidationError(res, 404, { field: "id", message: "Evidence record not found." });
+      return;
+    }
+    const before = cur.rows[0];
+    const reviewer = actorLabel(user);
+
+    const nextVerificationStatus = decision === "approve" ? "Verified" : "Rejected";
+    const nextReason =
+      decision === "approve"
+        ? (notes ? `Approved by ${reviewer}: ${notes}` : `Approved by ${reviewer} via manual review.`)
+        : `Rejected by ${reviewer}: ${notes}`;
+
+    const evUpdated = await query(
+      `UPDATE evidence_files
+       SET verification_status = $1, verification_reason = $2, verified_at = NOW()
+       WHERE id = $3
+       RETURNING id, assignment_id, storage_key, original_name, mime_type, size_bytes,
+                 TO_CHAR(submitted_completion_date, 'YYYY-MM-DD') AS submitted_completion_date,
+                 verification_status, verification_reason, uploaded_by, uploaded_at, verified_at`,
+      [nextVerificationStatus, nextReason, id]
+    );
+
+    let updatedAssignment: Record<string, any>;
+    if (decision === "approve") {
+      const asgRes = await query(
+        `UPDATE assignments
+         SET status = 'Completed', completion_date = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, status, TO_CHAR(completion_date, 'YYYY-MM-DD') AS completion_date, remarks`,
+        [before.submitted_completion_date, before.assignment_id]
+      );
+      updatedAssignment = asgRes.rows[0];
+    } else if (before.assignment_status === "Completed") {
+      const asgRes = await query(
+        `UPDATE assignments
+         SET status = 'In Progress', completion_date = NULL, updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, status, TO_CHAR(completion_date, 'YYYY-MM-DD') AS completion_date, remarks`,
+        [before.assignment_id]
+      );
+      updatedAssignment = asgRes.rows[0];
+    } else {
+      updatedAssignment = {
+        id: Number(before.assignment_id),
+        status: before.assignment_status,
+        completion_date: before.assignment_completion_date,
+        remarks: before.assignment_remarks
+      };
+    }
+
+    await logAudit(
+      reviewer,
+      decision === "approve" ? "EVIDENCE_APPROVED" : "EVIDENCE_REJECTED",
+      "evidence",
+      id,
+      {
+        verification_status: before.verification_status,
+        verification_reason: before.verification_reason,
+        assignment_status: before.assignment_status,
+        completion_date: before.assignment_completion_date
+      },
+      {
+        verification_status: nextVerificationStatus,
+        verification_reason: nextReason,
+        assignment_status: updatedAssignment.status,
+        completion_date: updatedAssignment.completion_date,
+        assignment_id: before.assignment_id
+      },
+      decision === "approve"
+        ? `Approved evidence #${id} for "${before.training_name}"${notes ? `: ${notes}` : " via manual review."}`
+        : `Rejected evidence #${id} for "${before.training_name}": ${notes}`
+    );
+
+    const row = evUpdated.rows[0];
+    const signed = createSignedViewToken(Number(row.id), String(row.storage_key), String(row.mime_type), String(row.original_name));
+    res.json({
+      evidence: { ...row, signed_view_url: `/api/evidence/file/${signed.token}`, expires_at: signed.expiresAt },
+      assignment: updatedAssignment
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // TEAMS MANAGEMENT (Admin only)
 app.get("/api/teams", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -608,20 +836,28 @@ app.get("/api/teams", requireAdmin, async (req: Request, res: Response, next: Ne
 app.post("/api/teams", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const { name, manager_lead = "", description = "" } = req.body as { name?: string; manager_lead?: string; description?: string };
-    if (!name || !name.trim()) {
-      res.status(400).json({ error: "Team name is required." });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = trimStr(body.name);
+    const manager_lead = trimStr(body.manager_lead);
+    const description = trimStr(body.description);
+    if (!name) {
+      sendValidationError(res, 400, { field: "name", message: "Team name is required." });
+      return;
+    }
+    const dup = await query<{ id: number }>("SELECT id FROM teams WHERE LOWER(name) = LOWER($1) LIMIT 1", [name]);
+    if (dup.rows.length) {
+      sendValidationError(res, 409, { field: "name", message: "A team with that name already exists." });
       return;
     }
     const r = await query(
       "INSERT INTO teams (name, manager_lead, description) VALUES ($1,$2,$3) RETURNING *",
-      [name.trim(), manager_lead.trim(), description.trim()]
+      [name, manager_lead, description]
     );
     await logAudit(actorLabel(user), "CREATE", "team", r.rows[0].id, null, r.rows[0], `Created team "${r.rows[0].name}".`);
     res.status(201).json({ team: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "A team with that name already exists." });
+      sendValidationError(res, 409, { field: "name", message: "A team with that name already exists." });
       return;
     }
     next(err);
@@ -631,17 +867,35 @@ app.post("/api/teams", requireAdmin, async (req: Request, res: Response, next: N
 app.patch("/api/teams/:id", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const id = Number(req.params.id);
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid team ID." });
+      return;
+    }
     const cur = await query("SELECT * FROM teams WHERE id = $1", [id]);
     if (!cur.rows.length) {
-      res.status(404).json({ error: "Team not found." });
+      sendValidationError(res, 404, { field: "id", message: "Team not found." });
       return;
     }
     const b = cur.rows[0];
-    const name = req.body.name !== undefined ? String(req.body.name).trim() : b.name;
-    const manager_lead = req.body.manager_lead !== undefined ? String(req.body.manager_lead).trim() : b.manager_lead;
-    const description = req.body.description !== undefined ? String(req.body.description).trim() : b.description;
-    const archived = req.body.archived !== undefined ? Boolean(req.body.archived) : b.archived;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = body.name !== undefined ? trimStr(body.name) : String(b.name);
+    const manager_lead = body.manager_lead !== undefined ? trimStr(body.manager_lead) : String(b.manager_lead ?? "");
+    const description = body.description !== undefined ? trimStr(body.description) : String(b.description ?? "");
+    const archived = body.archived !== undefined ? Boolean(body.archived) : Boolean(b.archived);
+
+    if (!name) {
+      sendValidationError(res, 400, { field: "name", message: "Team name is required." });
+      return;
+    }
+    const dup = await query<{ id: number }>(
+      "SELECT id FROM teams WHERE LOWER(name) = LOWER($1) AND id <> $2 LIMIT 1",
+      [name, id]
+    );
+    if (dup.rows.length) {
+      sendValidationError(res, 409, { field: "name", message: "A team with that name already exists." });
+      return;
+    }
 
     const r = await query(
       `UPDATE teams SET name=$1, manager_lead=$2, description=$3, archived=$4, updated_at=NOW() WHERE id=$5 RETURNING *`,
@@ -651,7 +905,7 @@ app.patch("/api/teams/:id", requireAdmin, async (req: Request, res: Response, ne
     res.json({ team: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "A team with that name already exists." });
+      sendValidationError(res, 409, { field: "name", message: "A team with that name already exists." });
       return;
     }
     next(err);
@@ -666,7 +920,12 @@ app.get("/api/employees", requireAdmin, async (req: Request, res: Response, next
     const where: string[] = [];
     const params: unknown[] = [];
     if (teamId && teamId !== "all") {
-      params.push(Number(teamId));
+      const parsedTeamId = parsePositiveInt(teamId);
+      if (!parsedTeamId) {
+        sendValidationError(res, 400, { field: "teamId", message: "teamId must be a valid positive integer." });
+        return;
+      }
+      params.push(parsedTeamId);
       where.push(`e.team_id = $${params.length}`);
     }
     if (q.trim()) {
@@ -689,30 +948,48 @@ app.get("/api/employees", requireAdmin, async (req: Request, res: Response, next
 app.post("/api/employees", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const body = req.body as Record<string, any>;
-    const eid = String(body.eid ?? "").trim();
-    const name = String(body.name ?? "").trim();
-    const rawEmail = String(body.email ?? "").trim();
-    const job_title = String(body.job_title ?? "Associate").trim() || "Associate";
-    const role = String(body.role ?? "employee").trim() || "employee";
-    const active = body.active !== undefined ? Boolean(body.active) : true;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const eid = trimStr(body.eid);
+    const name = trimStr(body.name);
+    const rawEmail = trimStr(body.email);
+    const job_title = trimStr(body.job_title) || "Associate";
+    const role = body.role !== undefined && trimStr(body.role) !== "" ? trimStr(body.role).toLowerCase() : "employee";
 
-    if (!eid || !name) {
-      res.status(400).json({ error: "FullName and Resource EID are required." });
-      return;
-    }
-    if (!["admin", "employee"].includes(role)) {
-      res.status(400).json({ error: "Role must be 'admin' or 'employee'." });
-      return;
+    const errors: FieldError[] = [];
+    if (!name) errors.push({ field: "name", message: "FullName is required." });
+    if (!eid) errors.push({ field: "eid", message: "Resource EID is required." });
+    if (!(ROLES as readonly string[]).includes(role)) {
+      errors.push({ field: "role", message: "Role must be 'admin' or 'employee'." });
     }
 
-    let resolvedTeamId = body.team_id ? Number(body.team_id) : 0;
+    const activeParsed = parseResourceActive(body, true);
+    if (activeParsed.error) errors.push(activeParsed.error);
+
+    if (rawEmail && !isValidEmail(rawEmail)) {
+      errors.push({ field: "email", message: "Email must be a valid email address." });
+    }
+
+    const hasExplicitTeam =
+      body.team_id !== undefined && body.team_id !== null && String(body.team_id).trim() !== "";
+    let resolvedTeamId: number | null = null;
+    if (hasExplicitTeam) {
+      resolvedTeamId = parsePositiveInt(body.team_id);
+      if (!resolvedTeamId) {
+        errors.push({ field: "team_id", message: "Selected team must be an active (non-archived) team." });
+      }
+    }
+
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
+      return;
+    }
+
     if (!resolvedTeamId) {
       const fallbackTeam = await query<{ id: number }>(
         "SELECT id FROM teams WHERE archived = FALSE ORDER BY name ASC LIMIT 1"
       );
       if (!fallbackTeam.rows.length) {
-        res.status(400).json({ error: "No active teams available. Create an active team first." });
+        sendValidationError(res, 400, { field: "team_id", message: "No active teams available. Create an active team first." });
         return;
       }
       resolvedTeamId = fallbackTeam.rows[0].id;
@@ -722,27 +999,49 @@ app.post("/api/employees", requireAdmin, async (req: Request, res: Response, nex
         [resolvedTeamId]
       );
       if (!checkTeam.rows.length || checkTeam.rows[0].archived) {
-        res.status(400).json({ error: "Selected team must be an active (non-archived) team." });
+        sendValidationError(res, 400, { field: "team_id", message: "Selected team must be an active (non-archived) team." });
         return;
       }
     }
 
-    const derivedEmail =
+    const sanitizedEid = eid.toLowerCase().replace(/[^a-z0-9._-]+/g, ".").replace(/^\.+|\.+$/g, "") || "resource";
+    const derivedEmail = (
       rawEmail ||
-      (name.includes("@")
-        ? name
-        : `${eid.toLowerCase().replace(/[^a-z0-9._-]+/g, ".")}@example.com`);
+      (isValidEmail(name) ? name : `${sanitizedEid}@example.com`)
+    ).toLowerCase();
+
+    if (!isValidEmail(derivedEmail)) {
+      sendValidationError(res, 400, { field: "email", message: "Email must be a valid email address." });
+      return;
+    }
+
+    const dupEid = await query<{ id: number }>(
+      "SELECT id FROM employees WHERE LOWER(eid) = LOWER($1) LIMIT 1",
+      [eid]
+    );
+    if (dupEid.rows.length) {
+      sendValidationError(res, 409, { field: "eid", message: "A resource with that Resource EID already exists." });
+      return;
+    }
+    const dupEmail = await query<{ id: number }>(
+      "SELECT id FROM employees WHERE LOWER(email) = LOWER($1) LIMIT 1",
+      [derivedEmail]
+    );
+    if (dupEmail.rows.length) {
+      sendValidationError(res, 409, { field: "email", message: "A resource with that email address already exists." });
+      return;
+    }
 
     const r = await query(
       `INSERT INTO employees (eid, name, email, job_title, role, team_id, active)
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [eid, name, derivedEmail.toLowerCase(), job_title, role, resolvedTeamId, active]
+      [eid, name, derivedEmail, job_title, role, resolvedTeamId, Boolean(activeParsed.value)]
     );
     await logAudit(actorLabel(user), "CREATE", "employee", r.rows[0].id, null, r.rows[0], `Added employee ${r.rows[0].name} (${r.rows[0].eid}).`);
     res.status(201).json({ employee: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "Resource EID and Email must be unique." });
+      sendValidationError(res, 409, { field: "eid", message: "Resource EID and Email must be unique." });
       return;
     }
     next(err);
@@ -752,36 +1051,91 @@ app.post("/api/employees", requireAdmin, async (req: Request, res: Response, nex
 app.patch("/api/employees/:id", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const id = Number(req.params.id);
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid employee ID." });
+      return;
+    }
     const cur = await query("SELECT * FROM employees WHERE id = $1", [id]);
     if (!cur.rows.length) {
-      res.status(404).json({ error: "Employee not found." });
+      sendValidationError(res, 404, { field: "id", message: "Employee not found." });
       return;
     }
     const b = cur.rows[0];
+    const body = (req.body || {}) as Record<string, unknown>;
 
-    const eid = req.body.eid !== undefined ? String(req.body.eid).trim() : b.eid;
-    const name = req.body.name !== undefined ? String(req.body.name).trim() : b.name;
-    const email = req.body.email !== undefined ? String(req.body.email).trim().toLowerCase() : b.email;
-    const job_title = req.body.job_title !== undefined ? String(req.body.job_title).trim() : b.job_title;
-    const role = req.body.role !== undefined ? String(req.body.role) : b.role;
-    if (!["admin", "employee"].includes(role)) {
-      res.status(400).json({ error: "Role must be 'admin' or 'employee'." });
+    const eid = body.eid !== undefined ? trimStr(body.eid) : String(b.eid);
+    const name = body.name !== undefined ? trimStr(body.name) : String(b.name);
+    const email = body.email !== undefined ? trimStr(body.email).toLowerCase() : String(b.email).toLowerCase();
+    const job_title = body.job_title !== undefined ? trimStr(body.job_title) : String(b.job_title ?? "Associate");
+    const role = body.role !== undefined ? trimStr(body.role).toLowerCase() : String(b.role);
+
+    const errors: FieldError[] = [];
+    if (!name) errors.push({ field: "name", message: "FullName is required." });
+    if (!eid) errors.push({ field: "eid", message: "Resource EID is required." });
+    if (!email || !isValidEmail(email)) {
+      errors.push({ field: "email", message: "Email must be a valid email address." });
+    }
+    if (!(ROLES as readonly string[]).includes(role)) {
+      errors.push({ field: "role", message: "Role must be 'admin' or 'employee'." });
+    }
+
+    const activeParsed = parseResourceActive(body, Boolean(b.active));
+    if (activeParsed.error) errors.push(activeParsed.error);
+
+    let team_id = Number(b.team_id);
+    if (body.team_id !== undefined) {
+      const parsedTeam = parsePositiveInt(body.team_id);
+      if (!parsedTeam) {
+        errors.push({ field: "team_id", message: "Selected team must be an active (non-archived) team." });
+      } else {
+        team_id = parsedTeam;
+      }
+    }
+
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
-    const team_id = req.body.team_id !== undefined ? Number(req.body.team_id) : b.team_id;
-    const active = req.body.active !== undefined ? Boolean(req.body.active) : b.active;
+
+    if (team_id !== Number(b.team_id)) {
+      const checkTeam = await query<{ id: number; archived: boolean }>(
+        "SELECT id, archived FROM teams WHERE id = $1",
+        [team_id]
+      );
+      if (!checkTeam.rows.length || checkTeam.rows[0].archived) {
+        sendValidationError(res, 400, { field: "team_id", message: "Selected team must be an active (non-archived) team." });
+        return;
+      }
+    }
+
+    const dupEid = await query<{ id: number }>(
+      "SELECT id FROM employees WHERE LOWER(eid) = LOWER($1) AND id <> $2 LIMIT 1",
+      [eid, id]
+    );
+    if (dupEid.rows.length) {
+      sendValidationError(res, 409, { field: "eid", message: "A resource with that Resource EID already exists." });
+      return;
+    }
+    const dupEmail = await query<{ id: number }>(
+      "SELECT id FROM employees WHERE LOWER(email) = LOWER($1) AND id <> $2 LIMIT 1",
+      [email, id]
+    );
+    if (dupEmail.rows.length) {
+      sendValidationError(res, 409, { field: "email", message: "A resource with that email address already exists." });
+      return;
+    }
 
     const r = await query(
       `UPDATE employees SET eid=$1, name=$2, email=$3, job_title=$4, role=$5, team_id=$6, active=$7, updated_at=NOW()
        WHERE id=$8 RETURNING *`,
-      [eid, name, email, job_title, role, team_id, active, id]
+      [eid, name, email, job_title, role, team_id, Boolean(activeParsed.value), id]
     );
     await logAudit(actorLabel(user), "UPDATE", "employee", id, b, r.rows[0], `Updated employee ${name} (${eid}).`);
     res.json({ employee: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "Employee ID (EID) and Email must be unique." });
+      sendValidationError(res, 409, { field: "eid", message: "Employee ID (EID) and Email must be unique." });
       return;
     }
     next(err);
@@ -814,55 +1168,60 @@ app.get("/api/trainings", requireAdmin, async (req: Request, res: Response, next
   }
 });
 
-const TRAINING_CATEGORIES = [
-  "Ethics and Compliance",
-  "Gen AI Level1",
-  "Gen AI Level2",
-  "Gen AI",
-  "Information Security",
-  "Core Capability",
-  "Workday",
-  "BANKING Focused"
-] as const;
-
-function isValidHttpUrl(value: string): boolean {
-  try {
-    const u = new URL(value);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 app.post("/api/trainings", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const body = req.body as Record<string, any>;
-    const name = String(body.name ?? "").trim();
-    const category = String(body.category ?? "").trim();
-    const due_date = String(body.due_date ?? "").trim();
-    const training_link = String(body.training_link ?? "").trim();
-    const fiscal_year = String(body.fiscal_year ?? "").trim() || "FY27";
-    const rawPriority = String(body.priority ?? "").trim();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = trimStr(body.name);
+    const category = trimStr(body.category);
+    const due_date = trimStr(body.due_date);
+    const training_link = trimStr(body.training_link);
+    const rawFy = trimStr(body.fiscal_year);
+    const fiscal_year = rawFy || "FY27";
+    const rawPriority = trimStr(body.priority);
     const priority = rawPriority || "Medium";
-    const code = String(body.code ?? "").trim();
+    const code = trimStr(body.code);
     const mandatory = body.mandatory !== undefined ? Boolean(body.mandatory) : true;
-    const description = String(body.description ?? "").trim();
+    const description = trimStr(body.description);
 
-    if (!name || !category || !due_date || !training_link) {
-      res.status(400).json({ error: "TrainingName, Category, DueDate, and TrainingLink are required." });
+    const errors: FieldError[] = [];
+    if (!name) errors.push({ field: "name", message: "TrainingName is required." });
+    if (!category) {
+      errors.push({ field: "category", message: "Category is required." });
+    } else if (!(TRAINING_CATEGORIES as readonly string[]).includes(category)) {
+      errors.push({ field: "category", message: `Category must be one of: ${TRAINING_CATEGORIES.join(", ")}.` });
+    }
+    if (rawPriority && !(PRIORITIES as readonly string[]).includes(rawPriority)) {
+      errors.push({ field: "priority", message: "Priority must be High, Medium, or Low." });
+    }
+    if (!due_date) {
+      errors.push({ field: "due_date", message: "DueDate is required." });
+    } else if (!isValidIsoDate(due_date)) {
+      errors.push({ field: "due_date", message: "DueDate must be a valid YYYY-MM-DD date." });
+    }
+    if (rawFy && !(FISCAL_YEARS as readonly string[]).includes(rawFy)) {
+      errors.push({ field: "fiscal_year", message: `FY must be one of: ${FISCAL_YEARS.join(", ")}.` });
+    }
+    if (!training_link) {
+      errors.push({ field: "training_link", message: "TrainingLink is required." });
+    } else if (!isValidHttpUrl(training_link)) {
+      errors.push({ field: "training_link", message: "TrainingLink must be a valid http:// or https:// URL." });
+    }
+
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
-    if (!(TRAINING_CATEGORIES as readonly string[]).includes(category)) {
-      res.status(400).json({ error: `Category must be one of: ${TRAINING_CATEGORIES.join(", ")}.` });
-      return;
-    }
-    if (!isValidHttpUrl(training_link)) {
-      res.status(400).json({ error: "TrainingLink must be a valid http(s) URL." });
-      return;
-    }
-    if (!["Low", "Medium", "High"].includes(priority)) {
-      res.status(400).json({ error: "Priority must be High, Medium, or Low." });
+
+    const dup = await query<{ id: number }>(
+      "SELECT id FROM trainings WHERE fiscal_year = $1 AND LOWER(name) = LOWER($2) LIMIT 1",
+      [fiscal_year, name]
+    );
+    if (dup.rows.length) {
+      sendValidationError(res, 409, {
+        field: "name",
+        message: `A training named "${name}" already exists in ${fiscal_year}.`
+      });
       return;
     }
 
@@ -876,7 +1235,10 @@ app.post("/api/trainings", requireAdmin, async (req: Request, res: Response, nex
     res.status(201).json({ training: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "A training with that name already exists in this fiscal year." });
+      sendValidationError(res, 409, {
+        field: "name",
+        message: "A training with that name already exists in this fiscal year."
+      });
       return;
     }
     next(err);
@@ -886,39 +1248,75 @@ app.post("/api/trainings", requireAdmin, async (req: Request, res: Response, nex
 app.patch("/api/trainings/:id", requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = req.user!;
-    const id = Number(req.params.id);
-    const cur = await query("SELECT * FROM trainings WHERE id = $1", [id]);
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      sendValidationError(res, 400, { field: "id", message: "Invalid training ID." });
+      return;
+    }
+    const cur = await query(
+      `SELECT id, fiscal_year, name, code, category, priority, mandatory,
+              TO_CHAR(due_date, 'YYYY-MM-DD') AS due_date, training_link, description, archived
+       FROM trainings WHERE id = $1`,
+      [id]
+    );
     if (!cur.rows.length) {
-      res.status(404).json({ error: "Training not found." });
+      sendValidationError(res, 404, { field: "id", message: "Training not found." });
       return;
     }
     const b = cur.rows[0];
+    const body = (req.body || {}) as Record<string, unknown>;
 
-    const fiscal_year = req.body.fiscal_year !== undefined ? (String(req.body.fiscal_year).trim() || b.fiscal_year) : b.fiscal_year;
-    const name = req.body.name !== undefined ? String(req.body.name).trim() : b.name;
-    const code = req.body.code !== undefined ? String(req.body.code).trim() : b.code;
-    const category = req.body.category !== undefined ? String(req.body.category).trim() : b.category;
-    const priority = req.body.priority !== undefined ? (String(req.body.priority).trim() || "Medium") : b.priority;
-    const mandatory = req.body.mandatory !== undefined ? Boolean(req.body.mandatory) : b.mandatory;
-    const due_date = req.body.due_date !== undefined ? String(req.body.due_date).trim() : b.due_date;
-    const training_link = req.body.training_link !== undefined ? String(req.body.training_link).trim() : b.training_link;
-    const description = req.body.description !== undefined ? String(req.body.description).trim() : b.description;
-    const archived = req.body.archived !== undefined ? Boolean(req.body.archived) : b.archived;
+    const rawFy = body.fiscal_year !== undefined ? trimStr(body.fiscal_year) : String(b.fiscal_year);
+    const fiscal_year = rawFy || String(b.fiscal_year);
+    const name = body.name !== undefined ? trimStr(body.name) : String(b.name);
+    const code = body.code !== undefined ? trimStr(body.code) : String(b.code ?? "");
+    const category = body.category !== undefined ? trimStr(body.category) : String(b.category);
+    const rawPriority = body.priority !== undefined ? trimStr(body.priority) : String(b.priority);
+    const priority = rawPriority || "Medium";
+    const mandatory = body.mandatory !== undefined ? Boolean(body.mandatory) : Boolean(b.mandatory);
+    const due_date = body.due_date !== undefined ? trimStr(body.due_date) : String(b.due_date);
+    const training_link = body.training_link !== undefined ? trimStr(body.training_link) : String(b.training_link);
+    const description = body.description !== undefined ? trimStr(body.description) : String(b.description ?? "");
+    const archived = body.archived !== undefined ? Boolean(body.archived) : Boolean(b.archived);
 
-    if (!name || !category || !due_date || !training_link) {
-      res.status(400).json({ error: "TrainingName, Category, DueDate, and TrainingLink are required." });
+    const errors: FieldError[] = [];
+    if (!name) errors.push({ field: "name", message: "TrainingName is required." });
+    if (!category) {
+      errors.push({ field: "category", message: "Category is required." });
+    } else if (!(TRAINING_CATEGORIES as readonly string[]).includes(category)) {
+      errors.push({ field: "category", message: `Category must be one of: ${TRAINING_CATEGORIES.join(", ")}.` });
+    }
+    if (rawPriority && !(PRIORITIES as readonly string[]).includes(rawPriority)) {
+      errors.push({ field: "priority", message: "Priority must be High, Medium, or Low." });
+    }
+    if (!due_date) {
+      errors.push({ field: "due_date", message: "DueDate is required." });
+    } else if (!isValidIsoDate(due_date)) {
+      errors.push({ field: "due_date", message: "DueDate must be a valid YYYY-MM-DD date." });
+    }
+    if (rawFy && !(FISCAL_YEARS as readonly string[]).includes(rawFy)) {
+      errors.push({ field: "fiscal_year", message: `FY must be one of: ${FISCAL_YEARS.join(", ")}.` });
+    }
+    if (!training_link) {
+      errors.push({ field: "training_link", message: "TrainingLink is required." });
+    } else if (!isValidHttpUrl(training_link)) {
+      errors.push({ field: "training_link", message: "TrainingLink must be a valid http:// or https:// URL." });
+    }
+
+    if (errors.length) {
+      sendValidationError(res, 400, errors);
       return;
     }
-    if (!(TRAINING_CATEGORIES as readonly string[]).includes(category)) {
-      res.status(400).json({ error: `Category must be one of: ${TRAINING_CATEGORIES.join(", ")}.` });
-      return;
-    }
-    if (!isValidHttpUrl(training_link)) {
-      res.status(400).json({ error: "TrainingLink must be a valid http(s) URL." });
-      return;
-    }
-    if (!["Low", "Medium", "High"].includes(priority)) {
-      res.status(400).json({ error: "Priority must be High, Medium, or Low." });
+
+    const dup = await query<{ id: number }>(
+      "SELECT id FROM trainings WHERE fiscal_year = $1 AND LOWER(name) = LOWER($2) AND id <> $3 LIMIT 1",
+      [fiscal_year, name, id]
+    );
+    if (dup.rows.length) {
+      sendValidationError(res, 409, {
+        field: "name",
+        message: `A training named "${name}" already exists in ${fiscal_year}.`
+      });
       return;
     }
 
@@ -934,7 +1332,10 @@ app.patch("/api/trainings/:id", requireAdmin, async (req: Request, res: Response
     res.json({ training: r.rows[0] });
   } catch (err) {
     if (pgErrorCode(err) === "23505") {
-      res.status(409).json({ error: "A training with that name already exists in this fiscal year." });
+      sendValidationError(res, 409, {
+        field: "name",
+        message: "A training with that name already exists in this fiscal year."
+      });
       return;
     }
     next(err);
@@ -959,13 +1360,29 @@ app.get("/api/audit", requireAdmin, async (req: Request, res: Response, next: Ne
 });
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  if (pgErrorCode(err) === "LIMIT_FILE_SIZE") {
-    res.status(400).json({ error: "File exceeds the 5 MB upload limit." });
+  const code = pgErrorCode(err);
+  if (err instanceof SyntaxError && "status" in err && (err as { status?: number }).status === 400) {
+    sendValidationError(res, 400, { field: "body", message: "Invalid JSON request body." });
+    return;
+  }
+  if (code === "LIMIT_FILE_SIZE") {
+    sendValidationError(res, 400, { field: "file", message: "File exceeds the 5 MB upload limit." });
+    return;
+  }
+  if (code === "LIMIT_UNEXPECTED_FILE" || code === "LIMIT_PART_COUNT" || code === "LIMIT_FIELD_COUNT") {
+    sendValidationError(res, 400, { field: "file", message: "Invalid multipart file upload request." });
+    return;
+  }
+  if (code === "23505") {
+    sendValidationError(res, 409, { field: "general", message: "Duplicate record violates a uniqueness constraint." });
+    return;
+  }
+  if (code === "22P02" || code === "22007" || code === "22008" || code === "23503" || code === "23514") {
+    sendValidationError(res, 400, { field: "general", message: "Invalid input format or constraint violation." });
     return;
   }
   console.error("[API ERROR]", err);
-  const message = err instanceof Error ? err.message : "Internal server error";
-  res.status(500).json({ error: message });
+  res.status(500).json({ error: "Internal server error." });
 });
 
 const PORT = Number(process.env.PORT || 4000);

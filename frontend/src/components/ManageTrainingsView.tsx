@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api } from "../api.ts";
+import { api, extractFieldErrors } from "../api.ts";
 import type { Training, User } from "../types.ts";
-import { CATEGORIES, FISCAL_YEARS, categoryClass, formatDate } from "./helpers.ts";
+import { CATEGORIES, FISCAL_YEARS, PRIORITIES, categoryClass, formatDate, isValidHttpUrl, isValidIsoDate } from "./helpers.ts";
 
 interface TrainingForm {
   id: number | null;
@@ -24,15 +24,6 @@ const EMPTY_FORM: TrainingForm = {
   training_link: "",
   archived: false
 };
-
-function isValidHttpUrl(value: string): boolean {
-  try {
-    const u = new URL(value.trim());
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
 
 function toForm(t: Training): TrainingForm {
   return {
@@ -59,6 +50,8 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
   const [form, setForm] = useState<TrainingForm>(EMPTY_FORM);
   const [baseline, setBaseline] = useState<TrainingForm>(EMPTY_FORM);
   const [creating, setCreating] = useState(false);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const canEdit = user.role === "admin";
@@ -103,6 +96,8 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
 
   function startCreate(): void {
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     setCreating(true);
     setForm(EMPTY_FORM);
     setBaseline(EMPTY_FORM);
@@ -112,6 +107,8 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
   function selectTraining(t: Training): void {
     const next = toForm(t);
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     setCreating(false);
     setForm(next);
     setBaseline(next);
@@ -119,6 +116,8 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
 
   function handleCancel(): void {
     setMsg(null);
+    setTouched({});
+    setServerErrors({});
     if (creating) {
       const fallback = list.find((t) => !t.archived) || list[0];
       if (fallback) {
@@ -135,11 +134,59 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
     setForm(baseline);
   }
 
-  const isFormValid =
-    form.name.trim().length > 0 &&
-    form.category.trim().length > 0 &&
-    form.due_date.trim().length > 0 &&
-    isValidHttpUrl(form.training_link);
+  const effectiveFy = form.fiscal_year.trim() || "FY27";
+  const clientErrors: Record<string, string> = {};
+  const trimmedName = form.name.trim();
+  const trimmedLink = form.training_link.trim();
+  const trimmedDue = form.due_date.trim();
+
+  if (!trimmedName) {
+    clientErrors.name = "TrainingName is required.";
+  } else if (
+    list.some(
+      (t) =>
+        t.id !== form.id &&
+        t.fiscal_year === effectiveFy &&
+        t.name.trim().toLowerCase() === trimmedName.toLowerCase()
+    )
+  ) {
+    clientErrors.name = `A training named "${trimmedName}" already exists in ${effectiveFy}.`;
+  }
+  if (!form.category.trim()) {
+    clientErrors.category = "Category is required.";
+  } else if (!(CATEGORIES as readonly string[]).includes(form.category.trim())) {
+    clientErrors.category = "Select one of the 8 standardized categories.";
+  }
+  if (form.priority && !(PRIORITIES as readonly string[]).includes(form.priority)) {
+    clientErrors.priority = "Priority must be High, Medium, or Low.";
+  }
+  if (!trimmedDue) {
+    clientErrors.due_date = "DueDate is required.";
+  } else if (!isValidIsoDate(trimmedDue)) {
+    clientErrors.due_date = "DueDate must be a valid YYYY-MM-DD date.";
+  }
+  if (form.fiscal_year && !(FISCAL_YEARS as readonly string[]).includes(form.fiscal_year as (typeof FISCAL_YEARS)[number])) {
+    clientErrors.fiscal_year = `FY must be one of: ${FISCAL_YEARS.join(", ")}.`;
+  }
+  if (!trimmedLink) {
+    clientErrors.training_link = "TrainingLink is required.";
+  } else if (!isValidHttpUrl(trimmedLink)) {
+    clientErrors.training_link = "TrainingLink must be a valid http:// or https:// URL.";
+  }
+
+  const fieldError = (key: string): string => serverErrors[key] || (touched[key] ? clientErrors[key] || "" : "");
+  const markTouched = (key: string): void => setTouched((prev) => ({ ...prev, [key]: true }));
+  const updateField = <K extends keyof TrainingForm>(key: K, value: TrainingForm[K]): void => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+    setServerErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const isFormValid = Object.keys(clientErrors).length === 0;
 
   const isDirty =
     form.name.trim() !== baseline.name.trim() ||
@@ -151,28 +198,33 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
 
   async function handleSave(e: React.FormEvent): Promise<void> {
     e.preventDefault();
+    setTouched({ name: true, category: true, priority: true, due_date: true, fiscal_year: true, training_link: true });
     if (!isFormValid || !isDirty || saving) return;
     setMsg(null);
+    setServerErrors({});
     setSaving(true);
     try {
       const payload = {
         name: form.name.trim(),
-        category: form.category,
+        category: form.category.trim(),
         priority: form.priority || undefined,
-        due_date: form.due_date,
-        fiscal_year: form.fiscal_year || undefined,
+        due_date: form.due_date.trim(),
+        fiscal_year: form.fiscal_year.trim() || undefined,
         training_link: form.training_link.trim()
       };
       if (form.id && !creating) {
         await api.updateTraining(form.id, payload);
+        setTouched({});
         setMsg({ type: "ok", text: "Training updated and logged." });
         await load(form.id);
       } else {
         const created = await api.createTraining(payload);
+        setTouched({});
         setMsg({ type: "ok", text: "Training created and logged." });
         await load(created.training.id);
       }
     } catch (err) {
+      setServerErrors(extractFieldErrors(err));
       setMsg({ type: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setSaving(false);
@@ -268,7 +320,6 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
             <select className="select" value={fyFilter} onChange={(e) => setFyFilter(e.target.value)} aria-label="Filter catalog by fiscal year">
               <option value="all">All FY</option>
               {FISCAL_YEARS.map((fy) => <option key={fy} value={fy}>{fy}</option>)}
-              <option value="FY28">FY28</option>
             </select>
             <select className="select" value={catFilter} onChange={(e) => setCatFilter(e.target.value)} aria-label="Filter catalog by category">
               <option value="all">All Categories</option>
@@ -336,8 +387,8 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
                 {form.id ? (form.archived ? "Archived" : "Active") : "Draft"}
               </span>
             </div>
-            {form.training_link && form.training_link.startsWith("http") && (
-              <a className="ext-link ext-link-sm" href={form.training_link} target="_blank" rel="noopener noreferrer">
+            {form.training_link && isValidHttpUrl(form.training_link) && (
+              <a className="ext-link ext-link-sm" href={form.training_link.trim()} target="_blank" rel="noopener noreferrer">
                 Open Link
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
                   <path d="M9 18l6-6-6-6" />
@@ -346,7 +397,7 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
             )}
           </div>
 
-          <form className="form-pad" onSubmit={(e) => void handleSave(e)}>
+          <form className="form-pad" noValidate onSubmit={(e) => void handleSave(e)}>
             {msg && (
               <div className={`alert ${msg.type === "ok" ? "alert-ok" : "alert-err"}`} role={msg.type === "err" ? "alert" : "status"}>
                 {msg.text}
@@ -359,37 +410,45 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
                 ref={nameInputRef}
                 id="trName"
                 type="text"
-                className="input input-full"
+                className={`input input-full ${fieldError("name") ? "is-invalid" : ""}`}
                 placeholder="Enter training name"
                 value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                onChange={(e) => updateField("name", e.target.value)}
+                onBlur={() => markTouched("name")}
+                aria-invalid={Boolean(fieldError("name"))}
                 disabled={!canEdit}
                 required
               />
+              {fieldError("name") && <div className="field-err" role="alert">{fieldError("name")}</div>}
             </div>
 
             <div className="field">
               <label className="lbl" htmlFor="trCat">Category *</label>
               <select
                 id="trCat"
-                className="select input-full"
+                className={`select input-full ${fieldError("category") ? "is-invalid" : ""}`}
                 value={form.category}
-                onChange={(e) => setForm({ ...form, category: e.target.value })}
+                onChange={(e) => updateField("category", e.target.value)}
+                onBlur={() => markTouched("category")}
+                aria-invalid={Boolean(fieldError("category"))}
                 disabled={!canEdit}
                 required
               >
                 <option value="">Select category</option>
                 {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
+              {fieldError("category") && <div className="field-err" role="alert">{fieldError("category")}</div>}
             </div>
 
             <div className="field">
               <label className="lbl" htmlFor="trPrio">Priority</label>
               <select
                 id="trPrio"
-                className="select input-full"
+                className={`select input-full ${fieldError("priority") ? "is-invalid" : ""}`}
                 value={form.priority}
-                onChange={(e) => setForm({ ...form, priority: e.target.value as "" | "Low" | "Medium" | "High" })}
+                onChange={(e) => updateField("priority", e.target.value as "" | "Low" | "Medium" | "High")}
+                onBlur={() => markTouched("priority")}
+                aria-invalid={Boolean(fieldError("priority"))}
                 disabled={!canEdit}
               >
                 <option value="">Select priority</option>
@@ -397,6 +456,7 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
                 <option value="Medium">Medium</option>
                 <option value="Low">Low</option>
               </select>
+              {fieldError("priority") && <div className="field-err" role="alert">{fieldError("priority")}</div>}
             </div>
 
             <div className="field">
@@ -404,22 +464,27 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
               <input
                 id="trDue"
                 type="date"
-                className="input input-full"
+                className={`input input-full ${fieldError("due_date") ? "is-invalid" : ""}`}
                 placeholder="Select a due date..."
                 value={form.due_date}
-                onChange={(e) => setForm({ ...form, due_date: e.target.value })}
+                onChange={(e) => updateField("due_date", e.target.value)}
+                onBlur={() => markTouched("due_date")}
+                aria-invalid={Boolean(fieldError("due_date"))}
                 disabled={!canEdit}
                 required
               />
+              {fieldError("due_date") && <div className="field-err" role="alert">{fieldError("due_date")}</div>}
             </div>
 
             <div className="field">
               <label className="lbl" htmlFor="trFy">FY</label>
               <select
                 id="trFy"
-                className="select input-full"
+                className={`select input-full ${fieldError("fiscal_year") ? "is-invalid" : ""}`}
                 value={form.fiscal_year}
-                onChange={(e) => setForm({ ...form, fiscal_year: e.target.value })}
+                onChange={(e) => updateField("fiscal_year", e.target.value)}
+                onBlur={() => markTouched("fiscal_year")}
+                aria-invalid={Boolean(fieldError("fiscal_year"))}
                 disabled={!canEdit}
               >
                 <option value="">Select FY</option>
@@ -427,6 +492,7 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
                 <option value="FY27">FY27</option>
                 <option value="FY28">FY28</option>
               </select>
+              {fieldError("fiscal_year") && <div className="field-err" role="alert">{fieldError("fiscal_year")}</div>}
             </div>
 
             <div className="field">
@@ -434,13 +500,16 @@ export default function ManageTrainingsView({ user }: { user: User }): React.Rea
               <input
                 id="trLink"
                 type="url"
-                className="input input-full"
-                placeholder="Enter training link"
+                className={`input input-full ${fieldError("training_link") ? "is-invalid" : ""}`}
+                placeholder="https://learning.example.com/course"
                 value={form.training_link}
-                onChange={(e) => setForm({ ...form, training_link: e.target.value })}
+                onChange={(e) => updateField("training_link", e.target.value)}
+                onBlur={() => markTouched("training_link")}
+                aria-invalid={Boolean(fieldError("training_link"))}
                 disabled={!canEdit}
                 required
               />
+              {fieldError("training_link") && <div className="field-err" role="alert">{fieldError("training_link")}</div>}
             </div>
 
             <div className="form-footer">

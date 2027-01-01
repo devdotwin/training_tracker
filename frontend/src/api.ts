@@ -1,12 +1,14 @@
 import type {
   AssignmentRow,
+  AssignmentStatus,
   AuditLogEntry,
   DashboardData,
   Employee,
   EvidenceItem,
   Team,
   Training,
-  User
+  User,
+  VerificationStatus
 } from "./types.ts";
 
 let currentDevEid = localStorage.getItem("tl_dev_eid") || "EID-1002";
@@ -20,6 +22,40 @@ export function setDevEid(eid: string): void {
   localStorage.setItem("tl_dev_eid", eid);
 }
 
+export interface FieldError {
+  field: string;
+  message: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  field?: string;
+  errors: FieldError[];
+
+  constructor(message: string, status: number, field?: string, errors: FieldError[] = []) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.field = field;
+    this.errors = errors;
+  }
+}
+
+export function extractFieldErrors(err: unknown): Record<string, string> {
+  if (!(err instanceof ApiError)) return {};
+  const map: Record<string, string> = {};
+  if (err.errors && err.errors.length) {
+    for (const item of err.errors) {
+      if (item.field && item.field !== "general" && !map[item.field]) {
+        map[item.field] = item.message;
+      }
+    }
+  } else if (err.field && err.field !== "general") {
+    map[err.field] = err.message;
+  }
+  return map;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...((options.headers as Record<string, string>) || {}),
@@ -29,9 +65,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers["Content-Type"] = "application/json";
   }
   const res = await fetch(path, { ...options, headers });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+    field?: string;
+    errors?: FieldError[];
+  };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.field,
+      Array.isArray(data.errors) ? data.errors : []
+    );
   }
   return data;
 }
@@ -58,7 +103,13 @@ export const api = {
     fd.append("file", file);
     fd.append("completion_date", completionDate);
     return request<{
-      evidence: { signed_view_url: string };
+      evidence: {
+        id: number;
+        original_name: string;
+        verification_status: VerificationStatus;
+        verification_reason: string;
+        signed_view_url: string;
+      };
       verification: { passed: boolean; reason: string };
       autoCompleted: boolean;
     }>(`/api/assignments/${id}/evidence`, { method: "POST", body: fd });
@@ -67,6 +118,11 @@ export const api = {
     const qs = new URLSearchParams(params);
     return request<{ items: EvidenceItem[] }>(`/api/evidence?${qs.toString()}`);
   },
+  reviewEvidence: (id: number, body: { decision: "approve" | "reject"; notes?: string }) =>
+    request<{
+      evidence: EvidenceItem;
+      assignment: { id: number; status: AssignmentStatus; completion_date: string | null; remarks: string };
+    }>(`/api/evidence/${id}/review`, { method: "PATCH", body: JSON.stringify(body) }),
   getTeams: (includeArchived = false) => request<{ teams: Team[] }>(`/api/teams?includeArchived=${includeArchived}`),
   createTeam: (body: Partial<Team>) => request<{ team: Team }>("/api/teams", { method: "POST", body: JSON.stringify(body) }),
   updateTeam: (id: number, body: Partial<Team>) =>
